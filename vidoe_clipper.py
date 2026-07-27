@@ -481,23 +481,38 @@ class FrameLoader(QThread):
 
 class FrameEditorDialog(QDialog):
     """
-    Lets the user scrub through a video, pick a start/end frame, and extract
-    that range as a single clip using VideoProcessor (via the `clips` param:
-    (start_time_seconds, end_time_seconds, base_name)).
+    Lets the user scrub through a video, mark start/end points, and build up
+    a list of named "chunks" (clips). Each chunk can be renamed and its
+    start/end can be reloaded and adjusted at any time before processing.
+    "Process All Chunks" then runs them all, in order, into a single output
+    subfolder via VideoProcessor (using the `clips` param:
+    (start_time_seconds, end_time_seconds, name)).
     """
     def __init__(self, video_path, output_dir, mode, target_size, bitrate, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Frame Editor")
-        self.setMinimumSize(800, 500)
+        self.setMinimumSize(860, 640)
         self.video_path = video_path
         self.output_dir = output_dir
         self.mode = mode
         self.target_size = target_size
         self.bitrate = bitrate
 
-        self.clip_start_frame = None
-        self.clip_end_frame = None
+        # Pending start/end selection (in frames) not yet added/saved to a chunk
+        self.pending_start_frame = None
+        self.pending_end_frame = None
+        # Row index currently being edited (None == "adding a new chunk")
+        self.editing_row = None
+
+        # The list of chunks: [{'name': str, 'start_frame': int, 'end_frame': int}, ...]
+        self.chunks = []
+
         self.processor = None
+        self.processing_all = False
+        self._chunk_queue = []
+        self._chunk_total = 0
+        self._chunk_index = 0
+        self._chunk_output_dir = None
 
         # Replace your cap initialization with FrameLoader
         self.frame_loader = FrameLoader(video_path, cache_size=10)
@@ -547,12 +562,12 @@ class FrameEditorDialog(QDialog):
     def setup_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
         # Video preview
         self.preview_label = QLabel()
         self.preview_label.setObjectName("preview")
-        self.preview_label.setMinimumSize(640, 320)
+        self.preview_label.setMinimumSize(640, 300)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.preview_label)
 
@@ -569,31 +584,65 @@ class FrameEditorDialog(QDialog):
         self.timeline_slider.valueChanged.connect(self.on_slider_changed)
         layout.addWidget(self.timeline_slider)
 
-        # Clip selection controls
-        clip_layout = QHBoxLayout()
+        # Set start / end controls
+        mark_layout = QHBoxLayout()
         self.set_start_btn = QPushButton("⏮ Set Start")
         self.set_end_btn = QPushButton("⏭ Set End")
-        self.clip_range_label = QLabel("Start: -- | End: --")
+        self.pending_range_label = QLabel("Pending — Start: -- | End: --")
 
         self.set_start_btn.clicked.connect(self.set_clip_start)
         self.set_end_btn.clicked.connect(self.set_clip_end)
 
-        clip_layout.addWidget(self.set_start_btn)
-        clip_layout.addWidget(self.set_end_btn)
-        clip_layout.addWidget(self.clip_range_label)
-        layout.addLayout(clip_layout)
+        mark_layout.addWidget(self.set_start_btn)
+        mark_layout.addWidget(self.set_end_btn)
+        mark_layout.addWidget(self.pending_range_label)
+        layout.addLayout(mark_layout)
 
-        # Extract / Close
+        # Chunk list management controls
+        chunk_actions_layout = QHBoxLayout()
+        self.add_chunk_btn = QPushButton("➕ Add Chunk")
+        self.load_chunk_btn = QPushButton("📥 Load Selected")
+        self.update_chunk_btn = QPushButton("🔄 Update Selected")
+        self.remove_chunk_btn = QPushButton("🗑 Remove Selected")
+
+        self.add_chunk_btn.clicked.connect(self.add_chunk)
+        self.load_chunk_btn.clicked.connect(self.load_selected_chunk)
+        self.update_chunk_btn.clicked.connect(self.update_selected_chunk)
+        self.remove_chunk_btn.clicked.connect(self.remove_selected_chunk)
+
+        chunk_actions_layout.addWidget(self.add_chunk_btn)
+        chunk_actions_layout.addWidget(self.load_chunk_btn)
+        chunk_actions_layout.addWidget(self.update_chunk_btn)
+        chunk_actions_layout.addWidget(self.remove_chunk_btn)
+        layout.addLayout(chunk_actions_layout)
+
+        # Chunk list table: Name (editable by double-click), Start, End
+        self.chunk_table = QTableWidget(0, 3)
+        self.chunk_table.setHorizontalHeaderLabels(["Name", "Start (s)", "End (s)"])
+        self.chunk_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.chunk_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.chunk_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.chunk_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.chunk_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.chunk_table.itemChanged.connect(self.on_table_item_changed)
+        layout.addWidget(self.chunk_table)
+
+        # Process all / Close
         action_layout = QHBoxLayout()
-        self.extract_btn = QPushButton("✂️ Extract Clip")
+        self.process_all_btn = QPushButton("✨ Process All Chunks")
         self.close_btn = QPushButton("Close")
-        self.extract_btn.clicked.connect(self.extract_clip)
+        self.process_all_btn.clicked.connect(self.process_all_chunks)
         self.close_btn.clicked.connect(self.close)
-        action_layout.addWidget(self.extract_btn)
+        action_layout.addWidget(self.process_all_btn)
         action_layout.addWidget(self.close_btn)
         layout.addLayout(action_layout)
 
-        self.dialog_status = QLabel("")
+        self.chunks_progress = QProgressBar()
+        self.chunks_progress.setTextVisible(False)
+        self.chunks_progress.setFixedHeight(10)
+        layout.addWidget(self.chunks_progress)
+
+        self.dialog_status = QLabel("Mark a start and end, then Add Chunk.")
         self.dialog_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.dialog_status)
 
@@ -631,12 +680,37 @@ class FrameEditorDialog(QDialog):
                 margin: -5px 0;
                 border-radius: 7px;
             }
+            QTableWidget {
+                background-color: #2A2A3A;
+                color: #FFFFFF;
+                gridline-color: #3A3A4A;
+                border: 1px solid #3A3A4A;
+            }
+            QHeaderView::section {
+                background-color: #3A3A4A;
+                color: #FFFFFF;
+                padding: 4px;
+                border: none;
+            }
+            QProgressBar {
+                background: #2A2A3A;
+                border-radius: 4px;
+            }
+            QProgressBar::chunk {
+                background-color: #8E2DE2;
+                border-radius: 4px;
+            }
         """)
 
     # ---------- Frame navigation ----------
 
     def slider_to_frame(self, slider_pos):
         return int(round(slider_pos * (self.total_frames - 1) / self.slider_max))
+
+    def frame_to_slider(self, frame_index):
+        if self.total_frames <= 1:
+            return 0
+        return int(round(frame_index * self.slider_max / (self.total_frames - 1)))
 
     def update_position_label(self, frame_index=None):
         """Update position label with actual frame/time info"""
@@ -694,62 +768,209 @@ class FrameEditorDialog(QDialog):
                 painter.end()
                 self.preview_label.setPixmap(pixmap)
 
-    # ---------- Clip selection / extraction ----------
+    # ---------- Start/End marking ----------
 
     def _current_frame(self):
         return self.slider_to_frame(self.timeline_slider.value())
 
     def set_clip_start(self):
-        self.clip_start_frame = self._current_frame()
-        self._refresh_clip_range_label()
+        self.pending_start_frame = self._current_frame()
+        self._refresh_pending_label()
 
     def set_clip_end(self):
-        self.clip_end_frame = self._current_frame()
-        self._refresh_clip_range_label()
+        self.pending_end_frame = self._current_frame()
+        self._refresh_pending_label()
 
-    def _refresh_clip_range_label(self):
-        start_txt = f"{self.clip_start_frame / self.fps:.2f}s" if self.clip_start_frame is not None else "--"
-        end_txt = f"{self.clip_end_frame / self.fps:.2f}s" if self.clip_end_frame is not None else "--"
-        self.clip_range_label.setText(f"Start: {start_txt} | End: {end_txt}")
+    def _refresh_pending_label(self):
+        start_txt = f"{self.pending_start_frame / self.fps:.2f}s" if self.pending_start_frame is not None else "--"
+        end_txt = f"{self.pending_end_frame / self.fps:.2f}s" if self.pending_end_frame is not None else "--"
+        mode_txt = " (editing)" if self.editing_row is not None else ""
+        self.pending_range_label.setText(f"Pending{mode_txt} — Start: {start_txt} | End: {end_txt}")
 
-    def extract_clip(self):
-        if self.clip_start_frame is None or self.clip_end_frame is None:
+    def _validate_pending_range(self):
+        if self.pending_start_frame is None or self.pending_end_frame is None:
             QMessageBox.warning(self, "Error", "Please set both a start and end point first")
-            return
-
-        start_time = self.clip_start_frame / self.fps
-        end_time = self.clip_end_frame / self.fps
-        if end_time <= start_time:
+            return False
+        if self.pending_end_frame <= self.pending_start_frame:
             QMessageBox.warning(self, "Error", "End point must be after the start point")
+            return False
+        return True
+
+    def _reset_pending(self):
+        self.pending_start_frame = None
+        self.pending_end_frame = None
+        self.editing_row = None
+        self._refresh_pending_label()
+
+    # ---------- Chunk list management ----------
+
+    def add_chunk(self):
+        if not self._validate_pending_range():
+            return
+        name = f"chunk_{len(self.chunks) + 1}"
+        self.chunks.append({
+            "name": name,
+            "start_frame": self.pending_start_frame,
+            "end_frame": self.pending_end_frame,
+        })
+        self._refresh_table()
+        self._reset_pending()
+        self.dialog_status.setText(f"Added '{name}'. Double-click its name to rename it.")
+
+    def _refresh_table(self):
+        self.chunk_table.blockSignals(True)
+        self.chunk_table.setRowCount(len(self.chunks))
+        for row, chunk in enumerate(self.chunks):
+            name_item = QTableWidgetItem(chunk["name"])
+            name_item.setFlags(name_item.flags() | Qt.ItemFlag.ItemIsEditable)
+
+            start_item = QTableWidgetItem(f"{chunk['start_frame'] / self.fps:.2f}")
+            start_item.setFlags(start_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+            end_item = QTableWidgetItem(f"{chunk['end_frame'] / self.fps:.2f}")
+            end_item.setFlags(end_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+            self.chunk_table.setItem(row, 0, name_item)
+            self.chunk_table.setItem(row, 1, start_item)
+            self.chunk_table.setItem(row, 2, end_item)
+        self.chunk_table.blockSignals(False)
+
+    def on_table_item_changed(self, item):
+        if item.column() == 0 and 0 <= item.row() < len(self.chunks):
+            new_name = item.text().strip() or f"chunk_{item.row() + 1}"
+            self.chunks[item.row()]["name"] = new_name
+
+    def _selected_row(self):
+        row = self.chunk_table.currentRow()
+        if row < 0 or row >= len(self.chunks):
+            QMessageBox.warning(self, "Error", "Please select a chunk in the list first")
+            return None
+        return row
+
+    def load_selected_chunk(self):
+        row = self._selected_row()
+        if row is None:
+            return
+        chunk = self.chunks[row]
+        self.editing_row = row
+        self.pending_start_frame = chunk["start_frame"]
+        self.pending_end_frame = chunk["end_frame"]
+        self._refresh_pending_label()
+
+        # Move the preview/slider to the chunk's start so the user can see
+        # where it currently begins before adjusting.
+        slider_pos = self.frame_to_slider(chunk["start_frame"])
+        self.timeline_slider.setValue(slider_pos)
+        self.update_position_label(chunk["start_frame"])
+        self.request_frame(chunk["start_frame"])
+
+        self.dialog_status.setText(
+            f"Loaded '{chunk['name']}' for editing. Adjust with Set Start/Set End, then Update Selected."
+        )
+
+    def update_selected_chunk(self):
+        if self.editing_row is None:
+            QMessageBox.warning(self, "Error", "Load a chunk first (Load Selected), then adjust and update it")
+            return
+        if not self._validate_pending_range():
+            return
+        self.chunks[self.editing_row]["start_frame"] = self.pending_start_frame
+        self.chunks[self.editing_row]["end_frame"] = self.pending_end_frame
+        self._refresh_table()
+        name = self.chunks[self.editing_row]["name"]
+        self._reset_pending()
+        self.dialog_status.setText(f"Updated '{name}'.")
+
+    def remove_selected_chunk(self):
+        row = self._selected_row()
+        if row is None:
+            return
+        removed = self.chunks.pop(row)
+        if self.editing_row == row:
+            self._reset_pending()
+        self._refresh_table()
+        self.dialog_status.setText(f"Removed '{removed['name']}'.")
+
+    # ---------- Process all chunks ----------
+
+    def process_all_chunks(self):
+        if self.processing_all:
+            return
+        if not self.chunks:
+            QMessageBox.warning(self, "Error", "Add at least one chunk first")
             return
 
         base_name = os.path.splitext(os.path.basename(self.video_path))[0]
-        os.makedirs(self.output_dir, exist_ok=True)
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        folder_name = re.sub(r'[<>:"/\\|?*]', '_', f"{base_name}_clips_{timestamp}")
+        output_folder = os.path.join(self.output_dir, folder_name)
+        os.makedirs(output_folder, exist_ok=True)
 
-        self.extract_btn.setEnabled(False)
-        self.dialog_status.setText("⚙️ Extracting clip...")
+        self.processing_all = True
+        self.process_all_btn.setEnabled(False)
+        self.add_chunk_btn.setEnabled(False)
+        self.load_chunk_btn.setEnabled(False)
+        self.update_chunk_btn.setEnabled(False)
+        self.remove_chunk_btn.setEnabled(False)
+        self.chunks_progress.setValue(0)
+
+        # Snapshot the list so in-flight edits can't affect a run in progress.
+        self._chunk_queue = [dict(c) for c in self.chunks]
+        self._chunk_total = len(self._chunk_queue)
+        self._chunk_index = 0
+        self._chunk_output_dir = output_folder
+
+        self._process_next_chunk_in_queue()
+
+    def _process_next_chunk_in_queue(self):
+        if not self._chunk_queue:
+            self.processing_all = False
+            self.process_all_btn.setEnabled(True)
+            self.add_chunk_btn.setEnabled(True)
+            self.load_chunk_btn.setEnabled(True)
+            self.update_chunk_btn.setEnabled(True)
+            self.remove_chunk_btn.setEnabled(True)
+            self.chunks_progress.setValue(100)
+            self.dialog_status.setText(f"✅ All chunks saved to: {self._chunk_output_dir}")
+            return
+
+        chunk = self._chunk_queue.pop(0)
+        self._chunk_index += 1
+        start_time = chunk["start_frame"] / self.fps
+        end_time = chunk["end_frame"] / self.fps
+        safe_name = re.sub(r'[<>:"/\\|?*]', '_', chunk["name"]).strip() or f"clip_{self._chunk_index}"
+
+        self.dialog_status.setText(f"⚙️ Processing {self._chunk_index}/{self._chunk_total}: {safe_name}")
 
         self.processor = VideoProcessor(
             self.mode,
             self.video_path,
-            self.output_dir,
+            self._chunk_output_dir,
             None,
             self.bitrate,
             self.target_size,
-            clips=(start_time, end_time, base_name)
+            clips=(start_time, end_time, safe_name)
         )
-        self.processor.finished.connect(self._on_extract_finished)
-        self.processor.error_occurred.connect(self._on_extract_error)
+        self.processor.finished.connect(self._on_chunk_finished)
+        self.processor.error_occurred.connect(self._on_chunk_error)
         self.processor.start()
 
-    def _on_extract_finished(self, output_file):
-        self.extract_btn.setEnabled(True)
-        self.dialog_status.setText(f"✅ Clip saved: {os.path.basename(output_file)}")
+    def _on_chunk_finished(self, output_file):
+        if self.processor:
+            self.processor.deleteLater()
+            self.processor = None
+        pct = int((self._chunk_index / self._chunk_total) * 100) if self._chunk_total else 100
+        self.chunks_progress.setValue(pct)
+        self._process_next_chunk_in_queue()
 
-    def _on_extract_error(self, message):
-        self.extract_btn.setEnabled(True)
-        self.dialog_status.setText(f"❌ Error: {message}")
-        QMessageBox.critical(self, "Error", message)
+    def _on_chunk_error(self, message):
+        if self.processor:
+            self.processor.deleteLater()
+            self.processor = None
+        self.dialog_status.setText(f"❌ Error on chunk {self._chunk_index}/{self._chunk_total}: {message}")
+        QMessageBox.critical(self, "Error", f"Chunk {self._chunk_index} failed: {message}")
+        # Keep going with the remaining chunks instead of aborting the whole batch.
+        self._process_next_chunk_in_queue()
 
     def closeEvent(self, event):
         """Clean up frame loader"""
