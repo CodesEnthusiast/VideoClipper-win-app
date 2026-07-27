@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QPushButton, QLabel, QLineEdit, QRadioButton, QButtonGroup, QFileDialog,
     QProgressBar, QMessageBox, QFrame, QDialog, QTableWidget,
-    QTableWidgetItem, QHeaderView, QSlider,  QProgressDialog
+    QTableWidgetItem, QHeaderView, QSlider, QProgressDialog
 )
 from PySide6.QtCore import Qt, QThread, Signal, QProcess, QFileInfo, QFile, QMutex, QMutexLocker
 from PySide6.QtCore import Slot, QWaitCondition, QTimer
@@ -32,7 +32,10 @@ class VideoProcessor(QThread):
         self.output_directory = output_path
         self.chunk_duration = chunk_duration if chunk_duration else "FULL"
         self.bitrate = bitrate
-        self.target_size = target_size * 0.95 if target_size else 0
+        # target_size is kept as the value the user asked for; the 5% margin is
+        # applied only where we decide whether we need to re-encode, so the
+        # bitrate math below reads clearly instead of round-tripping *0.95//0.95.
+        self.target_size = target_size if target_size else 0
         self.start_time, self.end_time, self.base_name = clips if clips else (None, None, None)
         self.output = ""
         self.duration = None
@@ -42,7 +45,6 @@ class VideoProcessor(QThread):
         self.qprocess.finished.connect(self.log_data)
         self.logger = setup_logger()
         self.chunks = 0
-
 
     def get_vid_details(self, path):
         try:
@@ -54,54 +56,74 @@ class VideoProcessor(QThread):
             self.qprocess.setProgram("ffprobe")
             self.qprocess.setArguments(cmd[1:])  # skip the program name itself
             self.qprocess.start()
-            self.qprocess.waitForFinished()
+            self.qprocess.waitForFinished(-1)
             if self.qprocess.exitCode() != 0:
-                self.logger.warning(f"getting {path} detials failed with exit code: {self.qprocess.exitCode()}")
+                self.logger.warning(f"getting {path} details failed with exit code: {self.qprocess.exitCode()}")
                 self.logger.warning(self.output)
 
             # --- 2. Get file size  ---
             size_mb = self.get_file_size(path)
 
+            # --- 3. Read and parse the output ---
+            lines = self.output.strip().splitlines()
+            duration = lines[0] if lines else "0"
 
-
-            # --- 4. Read and parse the output ---
-            duration = self.output.strip().splitlines()[0]
-
-            # --- 5. Print and return ---
+            # --- 4. Return ---
             return float(duration), size_mb
 
         except Exception as e:
-            # self.error_occurred.emit(str(e))
+            self.logger.warning(f"get_vid_details failed for {path}: {e}")
             return 0.0, 0.0
 
     def get_file_size(self, path):
-        file_info = QFileInfo(path)
+        """Returns file size in MB, or 0 if the file doesn't exist / can't be read."""
         try:
+            file_info = QFileInfo(path)
             if file_info.exists():
-                return file_info.size()/ (1024 * 1024)  # Returns size in MB
-        except FileNotFoundError as e:
-            self.error_occurred.emit(str(e))
+                return file_info.size() / (1024 * 1024)
+        except Exception as e:
+            self.logger.warning(f"get_file_size failed for {path}: {e}")
+        return 0.0
 
     def run_qprocess_safely(self, program, cmd, chunk):
-        self.qprocess = QProcess()
-        self.output=""
-        self.qprocess.setProgram(program)
+        """
+        Runs an ffmpeg command synchronously and safely.
+
+        IMPORTANT: we must keep draining stdout/stderr (merged) while the
+        process runs. ffmpeg writes a continuous stream of progress info;
+        if nobody reads that pipe and the OS pipe buffer fills up, ffmpeg
+        blocks on write() and waitForFinished(-1) will hang forever. So we
+        create a fresh QProcess *and* re-wire its signals every time.
+        """
+        proc = QProcess()
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.output = ""
+
+        # Local buffer + handler so this call's output doesn't get lost or
+        # mixed with a previous call's connections.
+        def _drain():
+            data = proc.readAllStandardOutput()
+            self.output += data.data().decode(errors="replace")
+
+        proc.readyReadStandardOutput.connect(_drain)
+
+        proc.setProgram(program)
         cmd = [os.path.abspath(arg) if os.path.exists(arg) else arg for arg in cmd]
-        self.qprocess.setArguments(cmd[1:])
-        self.qprocess.start()
-        self.qprocess.waitForFinished(-1)
-        if self.qprocess.exitCode() != 0:
-            self.logger.warning(f"Chunk {chunk} failed with exit code {self.qprocess.exitCode()}")
+        proc.setArguments(cmd[1:])
+        proc.start()
+        proc.waitForFinished(-1)
+
+        # Drain anything left in the buffer after the process exits.
+        _drain()
+
+        if proc.exitCode() != 0:
+            self.logger.warning(f"Chunk {chunk} failed with exit code {proc.exitCode()}")
             self.logger.warning(self.output)
 
-        self.qprocess.close()  # Release handles
-        del self.qprocess
+        proc.close()
+        del proc
 
-        if os.name == 'nt':
-            import ctypes
-            ctypes.windll.kernel32.FlushFileBuffers(-1)
-        else:
-            os.sync()  # Linux/Mac
+        os.sync() if os.name != 'nt' else None
 
     def extract_duration(self, text):
         match = re.search(r'Duration:\s*(\d+:\d+:\d+\.\d+)', text)
@@ -111,7 +133,7 @@ class VideoProcessor(QThread):
 
     def handle_stdout(self):
         data = self.qprocess.readAllStandardOutput()
-        text = data.data().decode()
+        text = data.data().decode(errors="replace")
         self.output += text
 
     def log_data(self):
@@ -120,37 +142,40 @@ class VideoProcessor(QThread):
 
     def core(self, input, start, chunk_duration, out_name, bitrate=None):
 
-        if not bitrate: #copy
+        if not bitrate:  # copy
             cmd = ["ffmpeg", "-v", "error", "-ss", str(start), "-i", input,
-                   "-t", str(chunk_duration), "-c", "copy","-reset_timestamps", "1",
-                '-movflags', '+faststart', out_name]
-        else: #reformat
+                   "-t", str(chunk_duration), "-c", "copy", "-reset_timestamps", "1",
+                   '-movflags', '+faststart', out_name]
+        else:  # reformat
             cmd = ['ffmpeg', "-ss", str(start), '-i', input, "-t", str(chunk_duration),
                    '-c:v', 'libx264', '-preset', 'slow', '-b:v', f"{bitrate}k",
                    '-c:a', 'aac', '-b:a', '128k', "-reset_timestamps", "1",
-                '-movflags', '+faststart', out_name]
+                   '-movflags', '+faststart', out_name]
         return cmd
 
     def run(self):
         try:
-
             vid_name = os.path.basename(self.video_path)
             video_duration, _ = self.get_vid_details(self.video_path)
 
-            #To make sure video_duration is not a string before any math
-            if self.chunk_duration == "FULL" :
+            # Make sure video_duration is not a string before any math
+            if self.chunk_duration == "FULL":
                 self.chunk_duration = video_duration
 
-            self.chunks = video_duration / self.chunk_duration if video_duration > self.chunk_duration else 1
-            self.chunks = self.chunks if self.chunks - int(self.chunks) == 0 else int(self.chunks) +1
-            # os.makedirs(self.output_directory, exist_ok=True)
-
-
-
-            if self.start_time is not None and self.end_time!=None and self.base_name!=None:
+            # If a specific clip range was requested, it overrides the chunk
+            # duration entirely. This MUST happen before we compute
+            # self.chunks, otherwise progress percentages are wrong.
+            if self.start_time is not None and self.end_time is not None and self.base_name is not None:
                 self.chunk_duration = self.end_time - self.start_time
                 video_duration = self.chunk_duration
-                vid_name =  self.base_name
+                vid_name = self.base_name
+
+            if not self.chunk_duration or self.chunk_duration <= 0:
+                self.chunk_duration = video_duration if video_duration > 0 else 1
+
+            self.chunks = video_duration / self.chunk_duration if video_duration > self.chunk_duration else 1
+            self.chunks = self.chunks if self.chunks - int(self.chunks) == 0 else int(self.chunks) + 1
+            self.chunks = max(self.chunks, 1)
 
             if self.mode == 1:  # Copy Mode
                 self.process_copy(video_duration, vid_name)
@@ -172,8 +197,7 @@ class VideoProcessor(QThread):
             out_name = os.path.join(self.output_directory, f"chunk_{i:03d}_{vid_name}_copied.mp4")
             cmd = self.core(self.video_path, start, self.chunk_duration, out_name)
             self.run_qprocess_safely("ffmpeg", cmd, out_name)
-            self.progress_updated.emit( ((i+1)/self.chunks * 100) )
-
+            self.progress_updated.emit(int((i + 1) / self.chunks * 100))
 
     def process_reformat(self, duration, vid_name):
         for i, start in enumerate(range(0, int(duration), int(self.chunk_duration))):
@@ -182,34 +206,35 @@ class VideoProcessor(QThread):
             out_name = os.path.join(self.output_directory, f"chunk_{i:03d}_{vid_name}_reformatted.mp4")
             cmd = self.core(self.video_path, start, self.chunk_duration, out_name, self.bitrate)
             self.run_qprocess_safely("ffmpeg", cmd, out_name)
-            self.progress_updated.emit( ((i+1)/self.chunks * 100) )
-
+            self.progress_updated.emit(int((i + 1) / self.chunks * 100))
 
     def process_smart(self, duration, vid_name):
         for i, start in enumerate(range(0, int(duration), int(self.chunk_duration))):
             # First try copy mode
             if self.start_time:
                 start = self.start_time
-            out_name =  os.path.join(self.output_directory, f"chunk_{i:03d}_{vid_name}_copied.mp4")
+            out_name = os.path.join(self.output_directory, f"chunk_{i:03d}_{vid_name}_copied.mp4")
             cmd = self.core(self.video_path, start, self.chunk_duration, out_name)
             self.run_qprocess_safely("ffmpeg", cmd, out_name)
-            self.progress_updated.emit(((((i + 1)/2) / self.chunks) * 100))
+            self.progress_updated.emit(int((((i + 1) / 2) / self.chunks) * 100))
 
+            # get_file_size now always returns a number (0 on failure), so this
+            # comparison can never throw a TypeError against None.
             size = self.get_file_size(out_name)
-            if size > self.target_size/0.95:
-                    # Calculate required bitrate
-                    self.bitrate = round((8192* self.target_size)/self.chunk_duration)-128
-                    # Re-encode with calculated bitrate
-                    new_out_name = os.path.join(self.output_directory, f"chunk_{i:03d}_{vid_name}_reformatted.mp4")
+            if size > self.target_size:
+                # Calculate required bitrate, applying a 5% safety margin so
+                # the encoded file lands comfortably under the target size.
+                safe_target = self.target_size * 0.95
+                self.bitrate = max(round((8192 * safe_target) / self.chunk_duration) - 128, 64)
+                # Re-encode with calculated bitrate
+                new_out_name = os.path.join(self.output_directory, f"chunk_{i:03d}_{vid_name}_reformatted.mp4")
 
-                    cmd = self.core(self.video_path, start, self.chunk_duration, new_out_name, self.bitrate)
-                    self.run_qprocess_safely("ffmpeg", cmd, new_out_name)
-                    # Remove original copied file
-                    QFile.remove(out_name)
+                cmd = self.core(self.video_path, start, self.chunk_duration, new_out_name, self.bitrate)
+                self.run_qprocess_safely("ffmpeg", cmd, new_out_name)
+                # Remove original copied file
+                QFile.remove(out_name)
 
-            self.progress_updated.emit( (((i+1)/self.chunks )* 100) )
-
-
+            self.progress_updated.emit(int((i + 1) / self.chunks * 100))
 
 
 # ----------------------------
@@ -232,22 +257,32 @@ class FolderListener(QThread):
         self.last_scan = 0
         self._interrupted = False
 
-
     def is_file_loading(self, filename):
         """Check if file is a temporary download"""
         return any(filename.endswith(ext) for ext in self.TEMP_EXTENSIONS)
 
+    def _sleep_interruptible(self, seconds):
+        """Sleep in small increments so stop() can interrupt us promptly
+        instead of blocking for the full duration."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if self._interrupted:
+                return False
+            time.sleep(min(0.25, max(0, end - time.time())))
+        return True
+
     def is_file_complete(self, file_path):
         """Check if file is completely downloaded"""
-        # Wait 5 seconds to ensure no changes
         try:
-            time.sleep(5)
+            if not self._sleep_interruptible(5):
+                return False
             stats = os.stat(file_path)
             initial_size = stats.st_size
             mtime = stats.st_mtime
-            time.sleep(2)
+            if not self._sleep_interruptible(2):
+                return False
             stats1 = os.stat(file_path)
-            return  stats1.st_size == initial_size  and stats1.st_mtime == mtime
+            return stats1.st_size == initial_size and stats1.st_mtime == mtime
         except FileNotFoundError:
             return False
         except OSError:
@@ -269,68 +304,74 @@ class FolderListener(QThread):
 
         while self.running and not self._interrupted:
             try:
-                # Get all video files in the folder wink wink
                 current_files = {}
                 for file in os.listdir(self.folder_path):
+                    if self._interrupted:
+                        break
                     # Skip non-video files
                     if not file.lower().endswith(('.mp4', '.mov', '.avi', '.mkv')):
                         continue
                     file_path = os.path.join(self.folder_path, file)
 
-                    if self.is_file_loading(file) or not self.is_file_complete(file_path):
+                    if self.is_file_loading(file):
                         continue
 
+                    # Cheap check first: if we've already processed this file
+                    # and its stat hasn't changed, skip the expensive 7-second
+                    # completeness check entirely. Without this, every scan
+                    # re-checks every already-processed file and the scan
+                    # loop gets slower the longer monitoring runs.
+                    try:
+                        stats = os.stat(file_path)
+                    except OSError:
+                        continue
+                    quick_key = [stats.st_mtime, stats.st_size]
 
+                    if file_path in self.processed_vids and self.processed_vids[file_path] == quick_key:
+                        current_files[file_path] = quick_key
+                        continue
+
+                    if not self.is_file_complete(file_path):
+                        continue
+
+                    # Re-stat after the completeness check in case it changed
                     stats = os.stat(file_path)
-                    mtime = stats.st_mtime
-                    current_size = stats.st_size
+                    current_files[file_path] = [stats.st_mtime, stats.st_size]
 
-                    current_files[file_path] = [mtime, current_size]
+                if self._interrupted:
+                    break
 
                 # Check for new or modified files
                 for file_path, lst in current_files.items():
-                    # If new file
                     if file_path not in self.processed_vids:
                         self.status_update.emit(f"🔍 New video detected: {os.path.basename(file_path)}"[:100])
-
-                        # Verify file is complete before processing
-                        if self.is_file_complete(file_path):
-                            self.new_video_detected.emit(file_path)
-                            self.processed_vids[file_path] = lst
-                        else:
-                            self.status_update.emit(f"⏳ Waiting for download completion: {os.path.basename(file_path)}"[:100])
-
-                    # If file has been modified
-                    elif self.processed_vids[file_path] != lst:
-                        self.status_update.emit(f"🔄 Video modified: {os.path.basename(file_path)}")
+                        self.new_video_detected.emit(file_path)
                         self.processed_vids[file_path] = lst
-
-                        # Verify file is complete before reprocessing
-                        if self.is_file_complete(file_path):
-                            self.new_video_detected.emit(file_path)
-
+                    elif self.processed_vids[file_path] != lst:
+                        self.status_update.emit(f"🔄 Video modified: {os.path.basename(file_path)}"[:100])
+                        self.processed_vids[file_path] = lst
+                        self.new_video_detected.emit(file_path)
 
                 # Remove files that no longer exist
                 for file_path in list(self.processed_vids.keys()):
                     if not os.path.exists(file_path):
-                        self.status_update.emit(f"🗑️ Video removed: {os.path.basename(file_path)}")
+                        self.status_update.emit(f"🗑️ Video removed: {os.path.basename(file_path)}"[:100])
                         del self.processed_vids[file_path]
 
-                # Update scan time
                 self.last_scan = time.time()
-            
 
             except Exception as e:
-                self.status_update.emit(f"⚠️ Monitoring error: {str(e)}")
+                self.status_update.emit(f"⚠️ Monitoring error: {str(e)}"[:150])
 
-            # Wait before next scan
-            time.sleep(1)
+            # Wait before next scan (interruptible)
+            self._sleep_interruptible(1)
 
     def stop(self):
         self.running = False
         self._interrupted = True
         self.quit()
         self.status_update.emit("🛑 Monitoring stopped")
+
 
 # ----------------------------
 # Frame Editor Dialog
@@ -379,7 +420,7 @@ class FrameLoader(QThread):
                 continue
 
             if self.cap is None or not self.cap.isOpened():
-                self.frame_loaded.emit(frame_index, None, False)
+                self.frame_loaded.emit(frame_index, QImage(), False)
                 continue
 
             # Check cache
@@ -400,16 +441,15 @@ class FrameLoader(QThread):
                 # Copy data before creating QImage
                 frame_rgb_copy = frame_rgb.copy()
                 q_img = QImage(frame_rgb_copy.data, w, h, bytes_per_line,
-                               QImage.Format.Format_RGB888).copy()
+                                QImage.Format.Format_RGB888).copy()
 
                 self.add_to_cache(frame_index, q_img)
                 self.frame_loaded.emit(frame_index, q_img, True)
             else:
-                self.frame_loaded.emit(frame_index, None, False)
+                self.frame_loaded.emit(frame_index, QImage(), False)
 
     def get_from_cache(self, frame_index):
         if frame_index in self.cache:
-            # Update LRU order
             if frame_index in self.cache_order:
                 self.cache_order.remove(frame_index)
             self.cache_order.append(frame_index)
@@ -418,7 +458,6 @@ class FrameLoader(QThread):
 
     def add_to_cache(self, frame_index, q_img):
         if len(self.cache) >= self.cache_size:
-            # Remove LRU
             lru = self.cache_order.pop(0)
             del self.cache[lru]
 
@@ -439,7 +478,13 @@ class FrameLoader(QThread):
         if self.cap:
             self.cap.release()
 
+
 class FrameEditorDialog(QDialog):
+    """
+    Lets the user scrub through a video, pick a start/end frame, and extract
+    that range as a single clip using VideoProcessor (via the `clips` param:
+    (start_time_seconds, end_time_seconds, base_name)).
+    """
     def __init__(self, video_path, output_dir, mode, target_size, bitrate, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Frame Editor")
@@ -449,13 +494,18 @@ class FrameEditorDialog(QDialog):
         self.mode = mode
         self.target_size = target_size
         self.bitrate = bitrate
+
+        self.clip_start_frame = None
+        self.clip_end_frame = None
+        self.processor = None
+
         # Replace your cap initialization with FrameLoader
         self.frame_loader = FrameLoader(video_path, cache_size=10)
         if not self.frame_loader.set_video(video_path):
             raise ValueError(f"Could not open video: {video_path}")
 
         # Get properties from loader
-        self.total_frames = self.frame_loader.total_frames
+        self.total_frames = max(self.frame_loader.total_frames, 1)
 
         # Get FPS separately (need temporary cap)
         temp_cap = cv2.VideoCapture(video_path)
@@ -469,15 +519,15 @@ class FrameEditorDialog(QDialog):
         # Keep your slider_max calculation
         MAX_STEPS = 1000
         self.slider_max = min(self.total_frames - 1, MAX_STEPS)
+        self.slider_max = max(self.slider_max, 1)
 
         self.pending_frame = None
         self.debounce_timer = QTimer()
         self.debounce_timer.setSingleShot(True)
-        self.debounce_timer.timeout.connect(self.debounced_update)
 
         try:
             self.setup_ui()
-            self.apply_styles()  # Your existing function
+            self.apply_styles()
 
             self.debounce_timer.timeout.connect(self.debounced_frame_request)
 
@@ -492,29 +542,127 @@ class FrameEditorDialog(QDialog):
             QMessageBox.critical(self, "Error", f"Failed to initialize dialog:\n{str(e)}")
             self.reject()
 
+    # ---------- UI ----------
+
+    def setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(12)
+
+        # Video preview
+        self.preview_label = QLabel()
+        self.preview_label.setObjectName("preview")
+        self.preview_label.setMinimumSize(640, 320)
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.preview_label)
+
+        # Position / time label
+        self.position_label = QLabel("Frame: 0/0 | Time: 0.00s/0.00s")
+        self.position_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.position_label)
+
+        # Timeline slider
+        self.timeline_slider = QSlider(Qt.Orientation.Horizontal)
+        self.timeline_slider.setMinimum(0)
+        self.timeline_slider.setMaximum(self.slider_max)
+        self.timeline_slider.setValue(0)
+        self.timeline_slider.valueChanged.connect(self.on_slider_changed)
+        layout.addWidget(self.timeline_slider)
+
+        # Clip selection controls
+        clip_layout = QHBoxLayout()
+        self.set_start_btn = QPushButton("⏮ Set Start")
+        self.set_end_btn = QPushButton("⏭ Set End")
+        self.clip_range_label = QLabel("Start: -- | End: --")
+
+        self.set_start_btn.clicked.connect(self.set_clip_start)
+        self.set_end_btn.clicked.connect(self.set_clip_end)
+
+        clip_layout.addWidget(self.set_start_btn)
+        clip_layout.addWidget(self.set_end_btn)
+        clip_layout.addWidget(self.clip_range_label)
+        layout.addLayout(clip_layout)
+
+        # Extract / Close
+        action_layout = QHBoxLayout()
+        self.extract_btn = QPushButton("✂️ Extract Clip")
+        self.close_btn = QPushButton("Close")
+        self.extract_btn.clicked.connect(self.extract_clip)
+        self.close_btn.clicked.connect(self.close)
+        action_layout.addWidget(self.extract_btn)
+        action_layout.addWidget(self.close_btn)
+        layout.addLayout(action_layout)
+
+        self.dialog_status = QLabel("")
+        self.dialog_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.dialog_status)
+
+    def apply_styles(self):
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #1E1E2E;
+            }
+            #preview {
+                background-color: #000000;
+                border: 1px solid #3A3A4A;
+                border-radius: 4px;
+            }
+            QLabel {
+                color: #CCCCCC;
+            }
+            QPushButton {
+                background-color: #3A3A4A;
+                color: #FFFFFF;
+                border: none;
+                border-radius: 4px;
+                padding: 6px 12px;
+            }
+            QPushButton:hover {
+                background-color: #4A4A5A;
+            }
+            QSlider::groove:horizontal {
+                background: #2A2A3A;
+                height: 6px;
+                border-radius: 3px;
+            }
+            QSlider::handle:horizontal {
+                background: #8E2DE2;
+                width: 14px;
+                margin: -5px 0;
+                border-radius: 7px;
+            }
+        """)
+
+    # ---------- Frame navigation ----------
+
+    def slider_to_frame(self, slider_pos):
+        return int(round(slider_pos * (self.total_frames - 1) / self.slider_max))
+
     def update_position_label(self, frame_index=None):
         """Update position label with actual frame/time info"""
         if frame_index is None:
-            # Get from slider if not provided
             slider_pos = self.timeline_slider.value()
-            frame_index = int(round(slider_pos * (self.total_frames - 1) / self.slider_max))
+            frame_index = self.slider_to_frame(slider_pos)
 
         time_sec = frame_index / self.fps
         self.position_label.setText(
             f"Frame: {frame_index}/{self.total_frames} | Time: {time_sec:.2f}s/{self.duration:.2f}s"
         )
-        
+
     def on_slider_changed(self, value):
         """Handle slider movement with debouncing"""
         self.debounce_timer.start(30)
-        # Update position label immediately
         self.update_position_label()
 
-    def debounced_update(self):
-        """Request frame after slider settles"""
+    def debounced_frame_request(self):
+        """Request frame after slider settles (renamed target of debounce_timer)"""
         slider_pos = self.timeline_slider.value()
-        actual_frame = int(round(slider_pos * (self.total_frames - 1) / self.slider_max))
+        actual_frame = self.slider_to_frame(slider_pos)
         self.request_frame(actual_frame)
+
+    # Kept for backward compatibility with any external callers.
+    def debounced_update(self):
+        self.debounced_frame_request()
 
     def request_frame(self, frame_index):
         """Request frame from background thread"""
@@ -526,7 +674,7 @@ class FrameEditorDialog(QDialog):
     def on_frame_loaded(self, frame_index, q_img, success):
         """Receive frame from background thread"""
         if frame_index == self.pending_frame:
-            if success and q_img:
+            if success and q_img and not q_img.isNull():
                 scaled_img = q_img.scaled(
                     self.preview_label.width(),
                     self.preview_label.height(),
@@ -535,7 +683,6 @@ class FrameEditorDialog(QDialog):
                 )
                 self.preview_label.setPixmap(QPixmap.fromImage(scaled_img))
             else:
-                # Your existing error handling - keep as is
                 pixmap = QPixmap(400, 250)
                 pixmap.fill(QColor(50, 50, 50))
                 painter = QPainter(pixmap)
@@ -547,12 +694,71 @@ class FrameEditorDialog(QDialog):
                 painter.end()
                 self.preview_label.setPixmap(pixmap)
 
+    # ---------- Clip selection / extraction ----------
+
+    def _current_frame(self):
+        return self.slider_to_frame(self.timeline_slider.value())
+
+    def set_clip_start(self):
+        self.clip_start_frame = self._current_frame()
+        self._refresh_clip_range_label()
+
+    def set_clip_end(self):
+        self.clip_end_frame = self._current_frame()
+        self._refresh_clip_range_label()
+
+    def _refresh_clip_range_label(self):
+        start_txt = f"{self.clip_start_frame / self.fps:.2f}s" if self.clip_start_frame is not None else "--"
+        end_txt = f"{self.clip_end_frame / self.fps:.2f}s" if self.clip_end_frame is not None else "--"
+        self.clip_range_label.setText(f"Start: {start_txt} | End: {end_txt}")
+
+    def extract_clip(self):
+        if self.clip_start_frame is None or self.clip_end_frame is None:
+            QMessageBox.warning(self, "Error", "Please set both a start and end point first")
+            return
+
+        start_time = self.clip_start_frame / self.fps
+        end_time = self.clip_end_frame / self.fps
+        if end_time <= start_time:
+            QMessageBox.warning(self, "Error", "End point must be after the start point")
+            return
+
+        base_name = os.path.splitext(os.path.basename(self.video_path))[0]
+        os.makedirs(self.output_dir, exist_ok=True)
+
+        self.extract_btn.setEnabled(False)
+        self.dialog_status.setText("⚙️ Extracting clip...")
+
+        self.processor = VideoProcessor(
+            self.mode,
+            self.video_path,
+            self.output_dir,
+            None,
+            self.bitrate,
+            self.target_size,
+            clips=(start_time, end_time, base_name)
+        )
+        self.processor.finished.connect(self._on_extract_finished)
+        self.processor.error_occurred.connect(self._on_extract_error)
+        self.processor.start()
+
+    def _on_extract_finished(self, output_file):
+        self.extract_btn.setEnabled(True)
+        self.dialog_status.setText(f"✅ Clip saved: {os.path.basename(output_file)}")
+
+    def _on_extract_error(self, message):
+        self.extract_btn.setEnabled(True)
+        self.dialog_status.setText(f"❌ Error: {message}")
+        QMessageBox.critical(self, "Error", message)
+
     def closeEvent(self, event):
         """Clean up frame loader"""
         if self.frame_loader:
             self.frame_loader.stop()
-        super().closeEvent(event)# ----------------------------
+        super().closeEvent(event)
 
+
+# ----------------------------
 # Main Application Window
 # ----------------------------
 
@@ -571,8 +777,9 @@ class VideoClipper(QMainWindow):
         self.target_size = None
         self.mode = None
         self.processor = None
-        self.video_queue_mutex = QMutex()  #Thread safety. Locks class and makes sure only one thread
-                                           #is accessing at a time
+        self.video_queue_mutex = QMutex()  # Thread safety: locks the queue so only
+                                            # one thread touches it at a time
+
     def setup_ui(self):
         # Central widget with dark background
         central_widget = QWidget()
@@ -701,7 +908,11 @@ class VideoClipper(QMainWindow):
         self.browse_output.clicked.connect(self.browse_output_folder)
         self.browse_monitor.clicked.connect(self.browse_monitor_folder)
         self.edit_frames.clicked.connect(self.open_frame_editor)
-        self.process_btn.clicked.connect(self._process_video)
+        # NOTE: connect via lambda so the QPushButton's `checked: bool` argument
+        # doesn't get passed through as `video_path` (that was a latent bug --
+        # os.path.basename(False) would raise if this were ever called while
+        # monitoring_active was True).
+        self.process_btn.clicked.connect(lambda: self._process_video(None))
         self.start_monitor.clicked.connect(self.start_monitoring)
         self.stop_monitor.clicked.connect(self.stop_monitoring)
         self.mode_group.buttonClicked.connect(self.update_ui)
@@ -809,24 +1020,32 @@ class VideoClipper(QMainWindow):
         if not self.output_field.text():
             QMessageBox.warning(self, "Error", "Please select the output file")
             return
-        if not self.mode:
-            try:
-                self.mode = self.mode_group.checkedId()
-            except:
-                QMessageBox.warning(self, "Error", "Please select a mode")
+
+        self.mode = self.mode_group.checkedId()
+        if self.mode == -1:
+            QMessageBox.warning(self, "Error", "Please select a mode")
+            return
+
         if self.mode == 2:  # Reformat
             try:
                 self.bitrate = int(self.bitrate_field.text())
-            except:
+            except ValueError:
                 self.bitrate = 800
 
         elif self.mode == 3:  # Smart
             try:
                 self.target_size = float(self.target_field.text())
-            except:
+            except ValueError:
                 self.target_size = 10
 
-        dialog = FrameEditorDialog(self.input_field.text(), self.output_field.text(), self.mode_group.checkedId(), self.target_size, self.bitrate, self)
+        try:
+            dialog = FrameEditorDialog(
+                self.input_field.text(), self.output_field.text(),
+                self.mode, self.target_size, self.bitrate, self
+            )
+        except ValueError as e:
+            QMessageBox.critical(self, "Error", str(e))
+            return
         dialog.exec()
 
     def sanitize_folder_name(self, name, max_length=200):
@@ -855,16 +1074,12 @@ class VideoClipper(QMainWindow):
     def make_long_path_safe(self, path):
         """Handle long paths for Windows with UNC prefix"""
         if os.name == 'nt' and len(path) > 200:
-            # Convert to absolute path
             path = os.path.abspath(path)
-
-            # Add UNC prefix if not already present
             if not path.startswith('\\\\?\\'):
                 path = '\\\\?\\' + path
-
         return path
 
-    def _process_video(self, video_path):
+    def _process_video(self, video_path=None):
         self.progress.setValue(0)
         # Prevent multiple processing at once
         if self.currently_processing:
@@ -894,25 +1109,22 @@ class VideoClipper(QMainWindow):
         if self.mode == 2:  # Reformat
             try:
                 self.bitrate = int(self.bitrate_field.text())
-            except:
+            except ValueError:
                 self.bitrate = 800
 
         elif self.mode == 3:  # Smart
             try:
                 self.target_size = float(self.target_field.text())
-            except:
+            except ValueError:
                 self.target_size = 10
 
         # Determine output directory
-        if self.monitoring_active:
+        if self.monitoring_active and video_path:
             # For monitored videos: create sanitized per-video directory
             base_name = os.path.splitext(os.path.basename(video_path))[0]
             safe_name = self.sanitize_folder_name(base_name)
             output_dir = os.path.join(self.listener.output_path, safe_name)
-
-            # Make path long-path safe for Windows
             output_dir = self.make_long_path_safe(output_dir)
-
             os.makedirs(output_dir, exist_ok=True)
         else:
             if not self.input_field.text():
@@ -920,11 +1132,11 @@ class VideoClipper(QMainWindow):
                 return
             video_path = self.input_field.text()
             output_dir = self.make_long_path_safe(self.output_field.text())
-
-
+            os.makedirs(output_dir, exist_ok=True)
 
         # Start processing
         self.currently_processing = True
+        self.set_ui_enabled(False)
         self.status.setText(f"⚙️ Processing: {os.path.basename(video_path)}"[:100])
 
         self.processor = VideoProcessor(
@@ -957,26 +1169,22 @@ class VideoClipper(QMainWindow):
             self.show_error("Output directory must be set for monitoring")
             return
 
-        # Validate mode is selected
         if self.mode_group.checkedId() == -1:
             self.show_error("Please select a processing mode first")
             return
 
-        # Create unique output directory for monitoring
         timestamp = time.strftime("%Y%m%d-%H%M%S")
         monitor_output = os.path.join(self.output_field.text(), f"monitored-{timestamp}")
         os.makedirs(monitor_output, exist_ok=True)
 
-        #Ensure no existing threads first for proper clean up
+        # Ensure no existing threads first for proper clean up
         self.stop_monitoring()
 
-        # Start monitoring thread
         self.listener = FolderListener(folder, monitor_output)
         self.listener.new_video_detected.connect(self.process_monitored_video)
         self.listener.status_update.connect(self.status.setText)
         self.listener.start()
 
-        # Update UI
         self.monitoring_active = True
         self.start_monitor.setEnabled(False)
         self.stop_monitor.setEnabled(True)
@@ -986,24 +1194,26 @@ class VideoClipper(QMainWindow):
         self.status.setText(f"🔍 Monitoring: {folder}")
 
     def stop_monitoring(self):
-        if not self.monitoring_active:
+        if not self.monitoring_active and self.listener is None:
             return
 
         if self.listener and self.listener.isRunning():
-            # Proper thread termination
-            self.listener.requestInterruption()  # Signal thread to stop
-            self.listener.quit()
-            if not self.listener.wait(2000):  # Wait up to 2 seconds
-                QMessageBox.warning(self,"Warning","Listener thread didn't stop gracefully")
-                self.listener.terminate()  # Force stop if necessary
+            self.listener.requestInterruption()
+            self.listener.stop()
+            # The listener's internal waits are now interruptible in ~0.25s
+            # increments (see FolderListener._sleep_interruptible), so a
+            # generous-but-bounded wait here should reliably succeed without
+            # ever needing terminate().
+            if not self.listener.wait(9000):
+                QMessageBox.warning(self, "Warning", "Listener thread didn't stop gracefully")
+                self.listener.terminate()
                 self.listener.wait()
 
-            # Clean up
             try:
                 self.listener.new_video_detected.disconnect()
                 self.listener.status_update.disconnect()
             except RuntimeError:
-                pass  # Ignore if already disconnected
+                pass
 
             self.listener.deleteLater()
             self.listener = None
@@ -1017,10 +1227,9 @@ class VideoClipper(QMainWindow):
         self.status.setText("🛑 Monitoring stopped")
 
     def process_monitored_video(self, video_path):
-        # Prevent multiple processing at once
-        with QMutexLocker(self.video_queue_mutex):  # Add a mutex
+        with QMutexLocker(self.video_queue_mutex):
             self.video_queue.append(video_path)
-        self.process_next_video()  # Add this line
+        self.process_next_video()
 
     def process_next_video(self):
         if self.currently_processing:
@@ -1045,7 +1254,7 @@ class VideoClipper(QMainWindow):
 
     def show_error(self, message):
         self.currently_processing = False
-        self.status.setText(f"❌ Error: {message}")
+        self.status.setText(f"❌ Error: {message}"[:150])
         QMessageBox.critical(self, "Error", message)
         self.set_ui_enabled(True)
 
@@ -1066,17 +1275,16 @@ class VideoClipper(QMainWindow):
         self.start_monitor.setEnabled(enabled and not self.monitoring_active)
         self.stop_monitor.setEnabled(self.monitoring_active)
 
-
     def closeEvent(self, event):
         self.stop_monitoring()
         event.accept()
 
 
-
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = VideoClipper()
-    icon = QIcon("./_internal/red_vic.ico")
-    app.setWindowIcon(QIcon(icon))
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_internal", "red_vic.ico")
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
     window.show()
     sys.exit(app.exec())
