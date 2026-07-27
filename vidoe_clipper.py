@@ -218,8 +218,6 @@ class VideoProcessor(QThread):
             self.run_qprocess_safely("ffmpeg", cmd, out_name)
             self.progress_updated.emit(int((((i + 1) / 2) / self.chunks) * 100))
 
-            # get_file_size now always returns a number (0 on failure), so this
-            # comparison can never throw a TypeError against None.
             size = self.get_file_size(out_name)
             if size > self.target_size:
                 # Calculate required bitrate, applying a 5% safety margin so
@@ -231,21 +229,16 @@ class VideoProcessor(QThread):
 
                 cmd = self.core(self.video_path, start, self.chunk_duration, new_out_name, self.bitrate)
                 self.run_qprocess_safely("ffmpeg", cmd, new_out_name)
-                # Remove original copied file
                 QFile.remove(out_name)
 
             self.progress_updated.emit(int((i + 1) / self.chunks * 100))
 
 
-# ----------------------------
-# PROPER Folder Listener
-# ----------------------------
 
 class FolderListener(QThread):
     new_video_detected = Signal(str)
     status_update = Signal(str)
 
-    # Add temporary file patterns to ignore
     TEMP_EXTENSIONS = ['.part', '.crdownload', '.tmp', '.download', '.!ut']
 
     def __init__(self, folder_path, output_path):
@@ -373,9 +366,6 @@ class FolderListener(QThread):
         self.status_update.emit("🛑 Monitoring stopped")
 
 
-# ----------------------------
-# Frame Editor Dialog
-# ----------------------------
 
 class FrameLoader(QThread):
     """Worker thread for loading and caching video frames without blocking UI"""
@@ -498,13 +488,10 @@ class FrameEditorDialog(QDialog):
         self.target_size = target_size
         self.bitrate = bitrate
 
-        # Pending start/end selection (in frames) not yet added/saved to a chunk
         self.pending_start_frame = None
         self.pending_end_frame = None
-        # Row index currently being edited (None == "adding a new chunk")
         self.editing_row = None
 
-        # The list of chunks: [{'name': str, 'start_frame': int, 'end_frame': int}, ...]
         self.chunks = []
 
         self.processor = None
@@ -514,7 +501,6 @@ class FrameEditorDialog(QDialog):
         self._chunk_index = 0
         self._chunk_output_dir = None
 
-        # Replace your cap initialization with FrameLoader
         self.frame_loader = FrameLoader(video_path, cache_size=10)
         if not self.frame_loader.set_video(video_path):
             raise ValueError(f"Could not open video: {video_path}")
@@ -531,7 +517,6 @@ class FrameEditorDialog(QDialog):
             self.fps = 1.0
         self.duration = self.total_frames / self.fps if self.fps > 0 else 0
 
-        # Keep your slider_max calculation
         MAX_STEPS = 1000
         self.slider_max = min(self.total_frames - 1, MAX_STEPS)
         self.slider_max = max(self.slider_max, 1)
@@ -734,7 +719,6 @@ class FrameEditorDialog(QDialog):
         actual_frame = self.slider_to_frame(slider_pos)
         self.request_frame(actual_frame)
 
-    # Kept for backward compatibility with any external callers.
     def debounced_update(self):
         self.debounced_frame_request()
 
@@ -857,8 +841,6 @@ class FrameEditorDialog(QDialog):
         self.pending_end_frame = chunk["end_frame"]
         self._refresh_pending_label()
 
-        # Move the preview/slider to the chunk's start so the user can see
-        # where it currently begins before adjusting.
         slider_pos = self.frame_to_slider(chunk["start_frame"])
         self.timeline_slider.setValue(slider_pos)
         self.update_position_label(chunk["start_frame"])
@@ -979,9 +961,6 @@ class FrameEditorDialog(QDialog):
         super().closeEvent(event)
 
 
-# ----------------------------
-# Main Application Window
-# ----------------------------
 
 class VideoClipper(QMainWindow):
     def __init__(self):
@@ -1129,10 +1108,7 @@ class VideoClipper(QMainWindow):
         self.browse_output.clicked.connect(self.browse_output_folder)
         self.browse_monitor.clicked.connect(self.browse_monitor_folder)
         self.edit_frames.clicked.connect(self.open_frame_editor)
-        # NOTE: connect via lambda so the QPushButton's `checked: bool` argument
-        # doesn't get passed through as `video_path` (that was a latent bug --
-        # os.path.basename(False) would raise if this were ever called while
-        # monitoring_active was True).
+
         self.process_btn.clicked.connect(lambda: self._process_video(None))
         self.start_monitor.clicked.connect(self.start_monitoring)
         self.stop_monitor.clicked.connect(self.stop_monitoring)
@@ -1341,7 +1317,6 @@ class VideoClipper(QMainWindow):
 
         # Determine output directory
         if self.monitoring_active and video_path:
-            # For monitored videos: create sanitized per-video directory
             base_name = os.path.splitext(os.path.basename(video_path))[0]
             safe_name = self.sanitize_folder_name(base_name)
             output_dir = os.path.join(self.listener.output_path, safe_name)
@@ -1421,10 +1396,7 @@ class VideoClipper(QMainWindow):
         if self.listener and self.listener.isRunning():
             self.listener.requestInterruption()
             self.listener.stop()
-            # The listener's internal waits are now interruptible in ~0.25s
-            # increments (see FolderListener._sleep_interruptible), so a
-            # generous-but-bounded wait here should reliably succeed without
-            # ever needing terminate().
+
             if not self.listener.wait(9000):
                 QMessageBox.warning(self, "Warning", "Listener thread didn't stop gracefully")
                 self.listener.terminate()
