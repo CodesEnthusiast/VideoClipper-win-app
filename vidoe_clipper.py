@@ -7,13 +7,40 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QPushButton, QLabel, QLineEdit, QRadioButton, QButtonGroup, QFileDialog,
     QProgressBar, QMessageBox, QFrame, QDialog, QTableWidget,
-    QTableWidgetItem, QHeaderView, QSlider, QProgressDialog
+    QTableWidgetItem, QHeaderView, QSlider, QProgressDialog,
+    QGroupBox, QSizePolicy, QGraphicsDropShadowEffect, QScrollArea
 )
 from PySide6.QtCore import Qt, QThread, Signal, QProcess, QFileInfo, QFile, QMutex, QMutexLocker
 from PySide6.QtCore import Slot, QWaitCondition, QTimer
 
 from PySide6.QtGui import QIcon, QColor, QPalette, QPainter, QPixmap, QImage, QCloseEvent, QFont
 from logger import setup_logger
+
+
+def apply_dark_titlebar(window):
+    """
+    On Windows 10 (1809+)/11, ask DWM to paint this window's native title bar
+    (the minimize/maximize/close strip) using the dark theme, so it matches
+    the rest of the app instead of showing up as a stark white bar.
+    No-op on other platforms, and safe to call if the API isn't available.
+    """
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        hwnd = int(window.winId())
+        value = ctypes.c_int(1)
+        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE on recent Windows 10/11 builds,
+        # 19 = the same attribute's id on earlier 1809-era builds.
+        for attribute in (20, 19):
+            result = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd), attribute,
+                ctypes.byref(value), ctypes.sizeof(value)
+            )
+            if result == 0:
+                break
+    except Exception:
+        pass  # Not on Windows, DWM unavailable, or an unsupported build — just skip it.
 
 
 # ----------------------------
@@ -218,6 +245,8 @@ class VideoProcessor(QThread):
             self.run_qprocess_safely("ffmpeg", cmd, out_name)
             self.progress_updated.emit(int((((i + 1) / 2) / self.chunks) * 100))
 
+            # get_file_size now always returns a number (0 on failure), so this
+            # comparison can never throw a TypeError against None.
             size = self.get_file_size(out_name)
             if size > self.target_size:
                 # Calculate required bitrate, applying a 5% safety margin so
@@ -229,16 +258,21 @@ class VideoProcessor(QThread):
 
                 cmd = self.core(self.video_path, start, self.chunk_duration, new_out_name, self.bitrate)
                 self.run_qprocess_safely("ffmpeg", cmd, new_out_name)
+                # Remove original copied file
                 QFile.remove(out_name)
 
             self.progress_updated.emit(int((i + 1) / self.chunks * 100))
 
 
+# ----------------------------
+# PROPER Folder Listener
+# ----------------------------
 
 class FolderListener(QThread):
     new_video_detected = Signal(str)
     status_update = Signal(str)
 
+    # Add temporary file patterns to ignore
     TEMP_EXTENSIONS = ['.part', '.crdownload', '.tmp', '.download', '.!ut']
 
     def __init__(self, folder_path, output_path):
@@ -366,6 +400,9 @@ class FolderListener(QThread):
         self.status_update.emit("🛑 Monitoring stopped")
 
 
+# ----------------------------
+# Frame Editor Dialog
+# ----------------------------
 
 class FrameLoader(QThread):
     """Worker thread for loading and caching video frames without blocking UI"""
@@ -481,17 +518,21 @@ class FrameEditorDialog(QDialog):
     def __init__(self, video_path, output_dir, mode, target_size, bitrate, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Frame Editor")
-        self.setMinimumSize(860, 640)
+        self.setMinimumSize(900, 780)
+        apply_dark_titlebar(self)
         self.video_path = video_path
         self.output_dir = output_dir
         self.mode = mode
         self.target_size = target_size
         self.bitrate = bitrate
 
+        # Pending start/end selection (in frames) not yet added/saved to a chunk
         self.pending_start_frame = None
         self.pending_end_frame = None
+        # Row index currently being edited (None == "adding a new chunk")
         self.editing_row = None
 
+        # The list of chunks: [{'name': str, 'start_frame': int, 'end_frame': int}, ...]
         self.chunks = []
 
         self.processor = None
@@ -501,6 +542,7 @@ class FrameEditorDialog(QDialog):
         self._chunk_index = 0
         self._chunk_output_dir = None
 
+        # Replace your cap initialization with FrameLoader
         self.frame_loader = FrameLoader(video_path, cache_size=10)
         if not self.frame_loader.set_video(video_path):
             raise ValueError(f"Could not open video: {video_path}")
@@ -517,6 +559,7 @@ class FrameEditorDialog(QDialog):
             self.fps = 1.0
         self.duration = self.total_frames / self.fps if self.fps > 0 else 0
 
+        # Keep your slider_max calculation
         MAX_STEPS = 1000
         self.slider_max = min(self.total_frames - 1, MAX_STEPS)
         self.slider_max = max(self.slider_max, 1)
@@ -544,51 +587,104 @@ class FrameEditorDialog(QDialog):
 
     # ---------- UI ----------
 
+    def _card(self, title):
+        box = QGroupBox(title)
+        box.setObjectName("card")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(16, 18, 16, 14)
+        v.setSpacing(8)
+        return box, v
+
+    def _hint(self, text):
+        lbl = QLabel(text)
+        lbl.setObjectName("hint")
+        lbl.setWordWrap(True)
+        return lbl
+
     def setup_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(10)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(14)
 
-        # Video preview
+        # ---- Header ----
+        header = QVBoxLayout()
+        header.setSpacing(2)
+        title = QLabel("Frame Editor")
+        title.setObjectName("dialogTitle")
+        subtitle = QLabel("Scrub the video, mark ranges, and queue up named clips to export together.")
+        subtitle.setObjectName("subtitle")
+        header.addWidget(title)
+        header.addWidget(subtitle)
+        layout.addLayout(header)
+
+        # ---- Preview card ----
+        preview_card, preview_v = self._card("Preview")
+
         self.preview_label = QLabel()
         self.preview_label.setObjectName("preview")
         self.preview_label.setMinimumSize(640, 300)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.preview_label)
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(24)
+        shadow.setOffset(0, 4)
+        shadow.setColor(QColor(0, 0, 0, 160))
+        self.preview_label.setGraphicsEffect(shadow)
+        preview_v.addWidget(self.preview_label)
 
-        # Position / time label
         self.position_label = QLabel("Frame: 0/0 | Time: 0.00s/0.00s")
         self.position_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.position_label)
+        preview_v.addWidget(self.position_label)
 
-        # Timeline slider
         self.timeline_slider = QSlider(Qt.Orientation.Horizontal)
         self.timeline_slider.setMinimum(0)
         self.timeline_slider.setMaximum(self.slider_max)
         self.timeline_slider.setValue(0)
+        self.timeline_slider.setToolTip("Drag to scrub through the video")
         self.timeline_slider.valueChanged.connect(self.on_slider_changed)
-        layout.addWidget(self.timeline_slider)
+        preview_v.addWidget(self.timeline_slider)
+        preview_v.addWidget(self._hint("Drag the slider (or click along it) to find the exact frame you want."))
 
-        # Set start / end controls
+        layout.addWidget(preview_card)
+
+        # ---- Step 1: mark a range ----
+        mark_card, mark_v = self._card("① Mark a Range")
+
         mark_layout = QHBoxLayout()
         self.set_start_btn = QPushButton("⏮ Set Start")
+        self.set_start_btn.setToolTip("Mark the current frame as the start of a clip")
         self.set_end_btn = QPushButton("⏭ Set End")
+        self.set_end_btn.setToolTip("Mark the current frame as the end of a clip")
         self.pending_range_label = QLabel("Pending — Start: -- | End: --")
+        self.pending_range_label.setObjectName("pendingChip")
 
         self.set_start_btn.clicked.connect(self.set_clip_start)
         self.set_end_btn.clicked.connect(self.set_clip_end)
 
         mark_layout.addWidget(self.set_start_btn)
         mark_layout.addWidget(self.set_end_btn)
-        mark_layout.addWidget(self.pending_range_label)
-        layout.addLayout(mark_layout)
+        mark_layout.addWidget(self.pending_range_label, 1)
+        mark_v.addLayout(mark_layout)
+        mark_v.addWidget(self._hint(
+            "Scrub to where the clip should begin and click Set Start, then scrub to where it should "
+            "end and click Set End. Once both are set, add it to your clip list below."
+        ))
 
-        # Chunk list management controls
+        layout.addWidget(mark_card)
+
+        # ---- Step 2: clip list ----
+        chunks_card, chunks_v = self._card("② Your Clips")
+
         chunk_actions_layout = QHBoxLayout()
-        self.add_chunk_btn = QPushButton("➕ Add Chunk")
+        self.add_chunk_btn = QPushButton("➕ Add as New Clip")
+        self.add_chunk_btn.setObjectName("primaryGhost")
+        self.add_chunk_btn.setToolTip("Save the pending start/end above as a new clip in the list")
         self.load_chunk_btn = QPushButton("📥 Load Selected")
-        self.update_chunk_btn = QPushButton("🔄 Update Selected")
-        self.remove_chunk_btn = QPushButton("🗑 Remove Selected")
+        self.load_chunk_btn.setToolTip("Bring the selected clip's range back so you can adjust it")
+        self.update_chunk_btn = QPushButton("🔄 Save Adjustment")
+        self.update_chunk_btn.setToolTip("Save your adjusted start/end back into the loaded clip")
+        self.remove_chunk_btn = QPushButton("🗑 Remove")
+        self.remove_chunk_btn.setObjectName("dangerGhost")
+        self.remove_chunk_btn.setToolTip("Delete the selected clip from the list")
 
         self.add_chunk_btn.clicked.connect(self.add_chunk)
         self.load_chunk_btn.clicked.connect(self.load_selected_chunk)
@@ -599,7 +695,7 @@ class FrameEditorDialog(QDialog):
         chunk_actions_layout.addWidget(self.load_chunk_btn)
         chunk_actions_layout.addWidget(self.update_chunk_btn)
         chunk_actions_layout.addWidget(self.remove_chunk_btn)
-        layout.addLayout(chunk_actions_layout)
+        chunks_v.addLayout(chunk_actions_layout)
 
         # Chunk list table: Name (editable by double-click), Start, End
         self.chunk_table = QTableWidget(0, 3)
@@ -609,83 +705,234 @@ class FrameEditorDialog(QDialog):
         self.chunk_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.chunk_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.chunk_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.chunk_table.setAlternatingRowColors(True)
+        self.chunk_table.verticalHeader().setDefaultSectionSize(30)
+        self.chunk_table.setToolTip("Double-click a name to rename it")
         self.chunk_table.itemChanged.connect(self.on_table_item_changed)
-        layout.addWidget(self.chunk_table)
+        chunks_v.addWidget(self.chunk_table)
+        chunks_v.addWidget(self._hint(
+            "Double-click a clip's name to rename it. Select a row, then Load Selected to bring its "
+            "range back for fine-tuning, adjust with Set Start/Set End, and Save Adjustment to keep it."
+        ))
 
-        # Process all / Close
+        layout.addWidget(chunks_card, 1)
+
+        # ---- Step 3: export ----
+        export_card, export_v = self._card("③ Export")
+
         action_layout = QHBoxLayout()
-        self.process_all_btn = QPushButton("✨ Process All Chunks")
+        self.process_all_btn = QPushButton("✨  Process All Clips  ✨")
+        self.process_all_btn.setObjectName("primaryButton")
+        self.process_all_btn.setMinimumHeight(42)
+        self.process_all_btn.setToolTip("Export every clip in the list into one new output folder")
         self.close_btn = QPushButton("Close")
         self.process_all_btn.clicked.connect(self.process_all_chunks)
         self.close_btn.clicked.connect(self.close)
-        action_layout.addWidget(self.process_all_btn)
+        action_layout.addWidget(self.process_all_btn, 1)
         action_layout.addWidget(self.close_btn)
-        layout.addLayout(action_layout)
+        export_v.addLayout(action_layout)
 
         self.chunks_progress = QProgressBar()
-        self.chunks_progress.setTextVisible(False)
-        self.chunks_progress.setFixedHeight(10)
-        layout.addWidget(self.chunks_progress)
+        self.chunks_progress.setTextVisible(True)
+        self.chunks_progress.setFormat("%p%")
+        self.chunks_progress.setFixedHeight(14)
+        export_v.addWidget(self.chunks_progress)
 
-        self.dialog_status = QLabel("Mark a start and end, then Add Chunk.")
+        self.dialog_status = QLabel("Mark a start and end, then add your first clip.")
+        self.dialog_status.setObjectName("statusChip")
+        self.dialog_status.setProperty("state", "neutral")
         self.dialog_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.dialog_status)
+        export_v.addWidget(self.dialog_status)
+        export_v.addWidget(self._hint("All clips are saved together into one new, timestamped subfolder inside your chosen output folder."))
+
+        layout.addWidget(export_card)
 
     def apply_styles(self):
         self.setStyleSheet("""
             QDialog {
-                background-color: #1E1E2E;
+                background-color: #14141C;
+            }
+            #dialogTitle {
+                font-size: 18px;
+                font-weight: 700;
+                color: #F5F5FA;
+            }
+            #subtitle {
+                font-size: 12px;
+                color: #8888A0;
+                margin-bottom: 2px;
             }
             #preview {
                 background-color: #000000;
-                border: 1px solid #3A3A4A;
-                border-radius: 4px;
+                border: 1px solid #2A2A3D;
+                border-radius: 8px;
             }
             QLabel {
-                color: #CCCCCC;
+                color: #C7C7D6;
             }
+            QLabel#hint {
+                color: #7E7E96;
+                font-size: 11px;
+                font-style: italic;
+                padding-top: 2px;
+            }
+            QLabel#pendingChip {
+                background-color: #23232F;
+                border: 1px solid #2E2E40;
+                border-radius: 6px;
+                padding: 6px 10px;
+                color: #C9AEFF;
+                font-weight: 600;
+            }
+
+            QGroupBox#card {
+                background-color: #1C1C28;
+                border: 1px solid #2A2A3D;
+                border-radius: 10px;
+                margin-top: 12px;
+                padding: 6px 0 4px 0;
+                font-weight: 600;
+            }
+            QGroupBox#card::title {
+                subcontrol-origin: margin;
+                subcontrol-position: top left;
+                left: 14px;
+                top: -2px;
+                padding: 2px 8px;
+                color: #C9AEFF;
+                font-size: 12px;
+                font-weight: 700;
+                background-color: #1C1C28;
+            }
+
             QPushButton {
-                background-color: #3A3A4A;
-                color: #FFFFFF;
-                border: none;
-                border-radius: 4px;
-                padding: 6px 12px;
+                background-color: #2E2E40;
+                color: #EDEDF5;
+                border: 1px solid #3A3A50;
+                border-radius: 6px;
+                padding: 7px 14px;
             }
             QPushButton:hover {
-                background-color: #4A4A5A;
+                background-color: #3A3A52;
+                border: 1px solid #4C4C68;
             }
+            QPushButton:pressed {
+                background-color: #28283A;
+            }
+            QPushButton:disabled {
+                background-color: #22222E;
+                color: #55556A;
+                border: 1px solid #2A2A3A;
+            }
+            QPushButton#primaryGhost:enabled {
+                border: 1px solid #6A4CB0;
+                color: #C9AEFF;
+            }
+            QPushButton#primaryGhost:enabled:hover {
+                background-color: #2A2044;
+            }
+            QPushButton#dangerGhost:enabled {
+                border: 1px solid #6A3A44;
+                color: #FF9AA6;
+            }
+            QPushButton#dangerGhost:enabled:hover {
+                background-color: #3A2228;
+            }
+            QPushButton#primaryButton {
+                background-color: #8E2DE2;
+                border: none;
+                color: white;
+                font-weight: 700;
+                font-size: 14px;
+                letter-spacing: 1px;
+            }
+            QPushButton#primaryButton:hover {
+                background-color: #9D3DEA;
+            }
+            QPushButton#primaryButton:pressed {
+                background-color: #7A22C8;
+            }
+            QPushButton#primaryButton:disabled {
+                background-color: #3A2E4A;
+                color: #7A6E90;
+            }
+
             QSlider::groove:horizontal {
-                background: #2A2A3A;
+                background: #23232F;
                 height: 6px;
                 border-radius: 3px;
             }
             QSlider::handle:horizontal {
                 background: #8E2DE2;
-                width: 14px;
+                width: 15px;
                 margin: -5px 0;
                 border-radius: 7px;
             }
+            QSlider::handle:horizontal:hover {
+                background: #9D3DEA;
+            }
+
             QTableWidget {
-                background-color: #2A2A3A;
-                color: #FFFFFF;
-                gridline-color: #3A3A4A;
-                border: 1px solid #3A3A4A;
+                background-color: #1C1C28;
+                alternate-background-color: #21212E;
+                color: #EDEDF5;
+                gridline-color: #2A2A3D;
+                border: 1px solid #2A2A3D;
+                border-radius: 6px;
+                selection-background-color: #4A2E80;
+                selection-color: #FFFFFF;
             }
             QHeaderView::section {
-                background-color: #3A3A4A;
-                color: #FFFFFF;
-                padding: 4px;
+                background-color: #23232F;
+                color: #C7C7D6;
+                padding: 6px;
                 border: none;
+                font-weight: 600;
             }
+
             QProgressBar {
-                background: #2A2A3A;
-                border-radius: 4px;
+                background: #23232F;
+                border: 1px solid #2E2E40;
+                border-radius: 7px;
+                color: #EDEDF5;
+                font-size: 10px;
+                text-align: center;
             }
             QProgressBar::chunk {
                 background-color: #8E2DE2;
-                border-radius: 4px;
+                border-radius: 7px;
+            }
+
+            QLabel#statusChip {
+                border-radius: 6px;
+                padding: 7px;
+                font-weight: 600;
+                background-color: #23232F;
+                border: 1px solid #2E2E40;
+                color: #C7C7D6;
+            }
+            QLabel#statusChip[state="processing"] {
+                background-color: #241E3A;
+                border: 1px solid #4A3A80;
+                color: #C9AEFF;
+            }
+            QLabel#statusChip[state="success"] {
+                background-color: #16261E;
+                border: 1px solid #2E6A46;
+                color: #6EE7A8;
+            }
+            QLabel#statusChip[state="error"] {
+                background-color: #2A1A1E;
+                border: 1px solid #7A3A42;
+                color: #FF9AA6;
             }
         """)
+
+    def _set_dialog_status(self, text, state="neutral"):
+        self.dialog_status.setText(text)
+        self.dialog_status.setProperty("state", state)
+        self.dialog_status.style().unpolish(self.dialog_status)
+        self.dialog_status.style().polish(self.dialog_status)
 
     # ---------- Frame navigation ----------
 
@@ -719,6 +966,7 @@ class FrameEditorDialog(QDialog):
         actual_frame = self.slider_to_frame(slider_pos)
         self.request_frame(actual_frame)
 
+    # Kept for backward compatibility with any external callers.
     def debounced_update(self):
         self.debounced_frame_request()
 
@@ -799,7 +1047,7 @@ class FrameEditorDialog(QDialog):
         })
         self._refresh_table()
         self._reset_pending()
-        self.dialog_status.setText(f"Added '{name}'. Double-click its name to rename it.")
+        self._set_dialog_status(f"Added '{name}'. Double-click its name to rename it.", "success")
 
     def _refresh_table(self):
         self.chunk_table.blockSignals(True)
@@ -841,13 +1089,16 @@ class FrameEditorDialog(QDialog):
         self.pending_end_frame = chunk["end_frame"]
         self._refresh_pending_label()
 
+        # Move the preview/slider to the chunk's start so the user can see
+        # where it currently begins before adjusting.
         slider_pos = self.frame_to_slider(chunk["start_frame"])
         self.timeline_slider.setValue(slider_pos)
         self.update_position_label(chunk["start_frame"])
         self.request_frame(chunk["start_frame"])
 
-        self.dialog_status.setText(
-            f"Loaded '{chunk['name']}' for editing. Adjust with Set Start/Set End, then Update Selected."
+        self._set_dialog_status(
+            f"Loaded '{chunk['name']}' for editing. Adjust with Set Start/Set End, then Save Adjustment.",
+            "processing"
         )
 
     def update_selected_chunk(self):
@@ -861,7 +1112,7 @@ class FrameEditorDialog(QDialog):
         self._refresh_table()
         name = self.chunks[self.editing_row]["name"]
         self._reset_pending()
-        self.dialog_status.setText(f"Updated '{name}'.")
+        self._set_dialog_status(f"Updated '{name}'.", "success")
 
     def remove_selected_chunk(self):
         row = self._selected_row()
@@ -871,7 +1122,7 @@ class FrameEditorDialog(QDialog):
         if self.editing_row == row:
             self._reset_pending()
         self._refresh_table()
-        self.dialog_status.setText(f"Removed '{removed['name']}'.")
+        self._set_dialog_status(f"Removed '{removed['name']}'.", "neutral")
 
     # ---------- Process all chunks ----------
 
@@ -913,7 +1164,7 @@ class FrameEditorDialog(QDialog):
             self.update_chunk_btn.setEnabled(True)
             self.remove_chunk_btn.setEnabled(True)
             self.chunks_progress.setValue(100)
-            self.dialog_status.setText(f"✅ All chunks saved to: {self._chunk_output_dir}")
+            self._set_dialog_status(f"✅ All chunks saved to: {self._chunk_output_dir}", "success")
             return
 
         chunk = self._chunk_queue.pop(0)
@@ -922,7 +1173,7 @@ class FrameEditorDialog(QDialog):
         end_time = chunk["end_frame"] / self.fps
         safe_name = re.sub(r'[<>:"/\\|?*]', '_', chunk["name"]).strip() or f"clip_{self._chunk_index}"
 
-        self.dialog_status.setText(f"⚙️ Processing {self._chunk_index}/{self._chunk_total}: {safe_name}")
+        self._set_dialog_status(f"⚙️ Processing {self._chunk_index}/{self._chunk_total}: {safe_name}", "processing")
 
         self.processor = VideoProcessor(
             self.mode,
@@ -949,7 +1200,7 @@ class FrameEditorDialog(QDialog):
         if self.processor:
             self.processor.deleteLater()
             self.processor = None
-        self.dialog_status.setText(f"❌ Error on chunk {self._chunk_index}/{self._chunk_total}: {message}")
+        self._set_dialog_status(f"❌ Error on chunk {self._chunk_index}/{self._chunk_total}: {message}", "error")
         QMessageBox.critical(self, "Error", f"Chunk {self._chunk_index} failed: {message}")
         # Keep going with the remaining chunks instead of aborting the whole batch.
         self._process_next_chunk_in_queue()
@@ -961,12 +1212,16 @@ class FrameEditorDialog(QDialog):
         super().closeEvent(event)
 
 
+# ----------------------------
+# Main Application Window
+# ----------------------------
 
 class VideoClipper(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AutoClipper")
         self.setMinimumSize(600, 500)
+        apply_dark_titlebar(self)
         self.listener = None
         self.setup_ui()
         self.apply_styles()
@@ -980,83 +1235,137 @@ class VideoClipper(QMainWindow):
         self.video_queue_mutex = QMutex()  # Thread safety: locks the queue so only
                                             # one thread touches it at a time
 
+    # Short description shown under the mode selector so people know what
+    # they just picked, without having to hover for the tooltip.
+    MODE_HINTS = {
+        1: "Fastest option — cuts the video without re-encoding, so quality never changes.",
+        2: "Re-encodes at a bitrate you choose — smaller files, your control over quality.",
+        3: "Tries a fast copy first, and only re-encodes chunks that land over your target size.",
+    }
+
+    def _card(self, title):
+        """A titled, rounded 'card' section — the main structural unit of the redesign."""
+        box = QGroupBox(title)
+        box.setObjectName("card")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(16, 18, 16, 14)
+        v.setSpacing(8)
+        return box, v
+
+    def _hint(self, text):
+        lbl = QLabel(text)
+        lbl.setObjectName("hint")
+        lbl.setWordWrap(True)
+        return lbl
+
+    def _icon_button(self, text, tooltip):
+        btn = QPushButton(text)
+        btn.setObjectName("iconButton")
+        btn.setFixedWidth(40)
+        btn.setToolTip(tooltip)
+        return btn
+
     def setup_ui(self):
-        # Central widget with dark background
+        # Central widget with dark background, wrapped in a scroll area so the
+        # window can shrink gracefully without clipping content.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # Hide the scrollbars entirely — the window still scrolls fine via
+        # mouse wheel/trackpad, it just doesn't show the (ugly, unstyled) bar.
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setCentralWidget(scroll)
+
         central_widget = QWidget()
         central_widget.setObjectName("mainWidget")
-        self.setCentralWidget(central_widget)
+        scroll.setWidget(central_widget)
 
         layout = QVBoxLayout(central_widget)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(15)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(16)
 
-        # Title
-        title = QLabel("Ready to process...Beep Bop...")
+        # ---- Header ----
+        header = QVBoxLayout()
+        header.setSpacing(2)
+        title = QLabel("AutoClipper")
         title.setObjectName("title")
-        title.setAlignment(Qt.AlignCenter)
-        layout.addWidget(title)
+        subtitle = QLabel("Chop long videos into clips — automatically, or on a schedule.")
+        subtitle.setObjectName("subtitle")
+        header.addWidget(title)
+        header.addWidget(subtitle)
+        layout.addLayout(header)
 
-        # Mode selection
+        # ---- Card: Source & Output ----
+        source_card, source_v = self._card("① Source & Output")
+
+        input_layout = QHBoxLayout()
+        self.input_field = QLineEdit()
+        self.input_field.setPlaceholderText("Select a video file...")
+        self.browse_input = self._icon_button("📁", "Browse for a video file")
+        self.edit_frames = QPushButton("✂️ Edit Frames")
+        self.edit_frames.setToolTip("Preview frames and build a custom list of named clips to export")
+        input_layout.addWidget(QLabel("Video:"))
+        input_layout.addWidget(self.input_field)
+        input_layout.addWidget(self.browse_input)
+        input_layout.addWidget(self.edit_frames)
+        source_v.addLayout(input_layout)
+        source_v.addWidget(self._hint("The video you want to chop. Use Edit Frames to hand-pick custom clip ranges instead."))
+
+        output_layout = QHBoxLayout()
+        self.output_field = QLineEdit()
+        self.output_field.setPlaceholderText("Select an output folder...")
+        self.browse_output = self._icon_button("📁", "Browse for an output folder")
+        output_layout.addWidget(QLabel("Output:"))
+        output_layout.addWidget(self.output_field)
+        output_layout.addWidget(self.browse_output)
+        source_v.addLayout(output_layout)
+        source_v.addWidget(self._hint("Every chunk this run produces gets saved here."))
+
+        layout.addWidget(source_card)
+
+        # ---- Card: Mode & Settings ----
+        mode_card, mode_v = self._card("② Mode & Settings")
+
         mode_layout = QHBoxLayout()
         self.mode_group = QButtonGroup()
-
         modes = [
-            ("🚀 Copy", "Fast, no re-encoding", 1),
-            ("🎨 Reformat", "Custom bitrate", 2),
-            ("🤖 Smart", "Auto quality", 3)
+            ("🚀 Copy", self.MODE_HINTS[1], 1),
+            ("🎨 Reformat", self.MODE_HINTS[2], 2),
+            ("🤖 Smart", self.MODE_HINTS[3], 3),
         ]
-
         for text, tooltip, mode_id in modes:
             btn = QRadioButton(text)
             btn.setToolTip(tooltip)
             self.mode_group.addButton(btn, mode_id)
             mode_layout.addWidget(btn)
-
-        layout.addLayout(mode_layout)
+        mode_v.addLayout(mode_layout)
         self.mode_group.button(3).setChecked(True)  # Smart mode default
 
-        # Input section
-        input_layout = QHBoxLayout()
-        self.input_field = QLineEdit()
-        self.input_field.setPlaceholderText("Select video file...")
-        self.browse_input = QPushButton("📁")
-        self.browse_input.setFixedWidth(40)
-        self.edit_frames = QPushButton("✂️ Edit Frames")
+        self.mode_hint_label = self._hint(self.MODE_HINTS[3])
+        mode_v.addWidget(self.mode_hint_label)
 
-        input_layout.addWidget(QLabel("Input:"))
-        input_layout.addWidget(self.input_field)
-        input_layout.addWidget(self.browse_input)
-        input_layout.addWidget(self.edit_frames)
-        layout.addLayout(input_layout)
-
-        # Output section
-        output_layout = QHBoxLayout()
-        self.output_field = QLineEdit()
-        self.output_field.setPlaceholderText("Select output folder...")
-        self.browse_output = QPushButton("📁")
-        self.browse_output.setFixedWidth(40)
-
-        output_layout.addWidget(QLabel("Output:"))
-        output_layout.addWidget(self.output_field)
-        output_layout.addWidget(self.browse_output)
-        layout.addLayout(output_layout)
-
-        # Parameters
         params_layout = QGridLayout()
+        params_layout.setHorizontalSpacing(10)
+        params_layout.setVerticalSpacing(6)
 
         # Duration parameter (always visible)
-        params_layout.addWidget(QLabel("Chunk Duration (sec): Set it to 0 to process the whole video"), 0, 0)
+        duration_label = QLabel("Chunk Duration (sec):")
+        params_layout.addWidget(duration_label, 0, 0)
         self.duration_field = QLineEdit("60")
         self.duration_field.setMaximumWidth(80)
+        self.duration_field.setToolTip("How long each chunk should be, in seconds. Set to 0 to keep the whole video as one piece.")
         params_layout.addWidget(self.duration_field, 0, 1)
+        params_layout.addWidget(self._hint("0 = process the whole video as a single piece instead of splitting it."), 1, 0, 1, 2)
 
         # Bitrate parameter (Reformat mode only)
         self.bitrate_layout = QHBoxLayout()
         self.bitrate_layout.addWidget(QLabel("Bitrate (kbps):"))
         self.bitrate_field = QLineEdit("800")
         self.bitrate_field.setMaximumWidth(80)
+        self.bitrate_field.setToolTip("Target video bitrate for re-encoding. Lower = smaller file, lower quality.")
         self.bitrate_layout.addWidget(self.bitrate_field)
-        params_layout.addLayout(self.bitrate_layout, 1, 0, 1, 2)
+        params_layout.addLayout(self.bitrate_layout, 2, 0, 1, 2)
         self.bitrate_layout.itemAt(0).widget().hide()
         self.bitrate_layout.itemAt(1).widget().hide()
 
@@ -1065,50 +1374,72 @@ class VideoClipper(QMainWindow):
         self.target_layout.addWidget(QLabel("Target Size (MB):"))
         self.target_field = QLineEdit("10")
         self.target_field.setMaximumWidth(80)
+        self.target_field.setToolTip("Smart mode re-encodes any chunk larger than this, aiming to land just under it.")
         self.target_layout.addWidget(self.target_field)
-        params_layout.addLayout(self.target_layout, 2, 0, 1, 2)
+        params_layout.addLayout(self.target_layout, 3, 0, 1, 2)
 
-        layout.addLayout(params_layout)
+        mode_v.addLayout(params_layout)
+        layout.addWidget(mode_card)
 
-        # Monitoring section
+        # ---- Card: Monitor a folder ----
+        monitor_card, monitor_v = self._card("③ Auto-Monitor a Folder (optional)")
+
         monitor_layout = QHBoxLayout()
         self.monitor_field = QLineEdit()
-        self.monitor_field.setPlaceholderText("Folder to monitor...")
-        self.browse_monitor = QPushButton("📁")
-        self.browse_monitor.setFixedWidth(40)
+        self.monitor_field.setPlaceholderText("Folder to watch for new videos...")
+        self.browse_monitor = self._icon_button("📁", "Browse for a folder to watch")
         self.start_monitor = QPushButton("▶ Start Monitoring")
         self.stop_monitor = QPushButton("⏹ Stop Monitoring")
+        self.stop_monitor.setObjectName("dangerGhost")
         self.stop_monitor.setEnabled(False)
 
-        monitor_layout.addWidget(QLabel("Monitor:"))
+        monitor_layout.addWidget(QLabel("Watch:"))
         monitor_layout.addWidget(self.monitor_field)
         monitor_layout.addWidget(self.browse_monitor)
         monitor_layout.addWidget(self.start_monitor)
         monitor_layout.addWidget(self.stop_monitor)
-        layout.addLayout(monitor_layout)
+        monitor_v.addLayout(monitor_layout)
+        monitor_v.addWidget(self._hint(
+            "Automatically processes any new (or modified) video dropped into this folder, "
+            "using the mode and settings above — handy for downloads or recordings folders."
+        ))
 
-        # Progress bar
+        layout.addWidget(monitor_card)
+
+        # ---- Progress + status chip ----
+        progress_card, progress_v = self._card("④ Progress")
+
         self.progress = QProgressBar()
-        self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(10)
-        layout.addWidget(self.progress)
+        self.progress.setTextVisible(True)
+        self.progress.setFormat("%p%")
+        self.progress.setFixedHeight(16)
+        progress_v.addWidget(self.progress)
 
-        # Status
         self.status = QLabel("Ready to process")
+        self.status.setObjectName("statusChip")
+        self.status.setProperty("state", "neutral")
         self.status.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.status)
+        progress_v.addWidget(self.status)
 
-        # Process button
-        self.process_btn = QPushButton("✨CHOP✨")
-        self.process_btn.setMinimumHeight(40)
+        layout.addWidget(progress_card)
+
+        # ---- Primary action ----
+        self.process_btn = QPushButton("✨  CHOP  ✨")
+        self.process_btn.setObjectName("primaryButton")
+        self.process_btn.setMinimumHeight(46)
+        self.process_btn.setToolTip("Process the selected video now, using the mode and settings above")
         layout.addWidget(self.process_btn)
+        layout.addStretch(1)
 
         # Setup connections
         self.browse_input.clicked.connect(self.browse_video)
         self.browse_output.clicked.connect(self.browse_output_folder)
         self.browse_monitor.clicked.connect(self.browse_monitor_folder)
         self.edit_frames.clicked.connect(self.open_frame_editor)
-
+        # NOTE: connect via lambda so the QPushButton's `checked: bool` argument
+        # doesn't get passed through as `video_path` (that was a latent bug --
+        # os.path.basename(False) would raise if this were ever called while
+        # monitoring_active was True).
         self.process_btn.clicked.connect(lambda: self._process_video(None))
         self.start_monitor.clicked.connect(self.start_monitoring)
         self.stop_monitor.clicked.connect(self.stop_monitoring)
@@ -1117,73 +1448,198 @@ class VideoClipper(QMainWindow):
     def apply_styles(self):
         self.setStyleSheet("""
             #mainWidget {
-                background-color: #1E1E2E;
+                background-color: #14141C;
             }
             #title {
-                font-size: 18px;
-                font-weight: bold;
-                color: #8E2DE2;
-                padding: 10px;
+                font-size: 22px;
+                font-weight: 700;
+                color: #F5F5FA;
+            }
+            #subtitle {
+                font-size: 12px;
+                color: #8888A0;
+                margin-bottom: 4px;
             }
             QLabel {
-                color: #AAAAAA;
+                color: #C7C7D6;
             }
+            QLabel#hint {
+                color: #7E7E96;
+                font-size: 11px;
+                font-style: italic;
+                padding-top: 2px;
+            }
+
+            /* ---- Card sections ---- */
+            QGroupBox#card {
+                background-color: #1C1C28;
+                border: 1px solid #2A2A3D;
+                border-radius: 10px;
+                margin-top: 12px;
+                padding: 6px 0 4px 0;
+                font-weight: 600;
+            }
+            QGroupBox#card::title {
+                subcontrol-origin: margin;
+                subcontrol-position: top left;
+                left: 14px;
+                top: -2px;
+                padding: 2px 8px;
+                color: #C9AEFF;
+                font-size: 12px;
+                font-weight: 700;
+                background-color: #1C1C28;
+            }
+
+            /* ---- Inputs ---- */
             QLineEdit {
-                background-color: #2A2A3A;
+                background-color: #23232F;
                 color: #FFFFFF;
-                border: 1px solid #3A3A4A;
-                border-radius: 4px;
-                padding: 5px;
+                border: 1px solid #34344A;
+                border-radius: 6px;
+                padding: 7px 8px;
+                selection-background-color: #8E2DE2;
             }
+            QLineEdit:focus {
+                border: 1px solid #9D6CFF;
+            }
+            QLineEdit:disabled {
+                color: #5A5A6E;
+                background-color: #1E1E28;
+            }
+            QLineEdit[monitoringActive="true"] {
+                background-color: #24352C;
+                border: 1px solid #3A6A4A;
+            }
+
+            /* ---- Buttons ---- */
             QPushButton {
-                background-color: #3A3A4A;
-                color: #FFFFFF;
-                border: none;
-                border-radius: 4px;
-                padding: 5px 10px;
+                background-color: #2E2E40;
+                color: #EDEDF5;
+                border: 1px solid #3A3A50;
+                border-radius: 6px;
+                padding: 7px 14px;
             }
             QPushButton:hover {
-                background-color: #4A4A5A;
+                background-color: #3A3A52;
+                border: 1px solid #4C4C68;
             }
+            QPushButton:pressed {
+                background-color: #28283A;
+            }
+            QPushButton:disabled {
+                background-color: #22222E;
+                color: #55556A;
+                border: 1px solid #2A2A3A;
+            }
+
+            QPushButton#iconButton {
+                background-color: #2E2E40;
+                padding: 7px 0;
+            }
+
+            QPushButton#dangerGhost:enabled {
+                border: 1px solid #6A3A44;
+                color: #FF9AA6;
+            }
+            QPushButton#dangerGhost:enabled:hover {
+                background-color: #3A2228;
+            }
+
+            QPushButton#primaryButton {
+                background-color: #8E2DE2;
+                border: none;
+                color: white;
+                font-weight: 700;
+                font-size: 15px;
+                letter-spacing: 1px;
+            }
+            QPushButton#primaryButton:hover {
+                background-color: #9D3DEA;
+            }
+            QPushButton#primaryButton:pressed {
+                background-color: #7A22C8;
+            }
+            QPushButton#primaryButton:disabled {
+                background-color: #3A2E4A;
+                color: #7A6E90;
+            }
+
             QRadioButton {
-                color: #CCCCCC;
-                spacing: 5px;
+                color: #DADAE6;
+                spacing: 6px;
+                padding: 2px 4px;
             }
+            QRadioButton::indicator {
+                width: 15px;
+                height: 15px;
+            }
+
+            /* ---- Progress ---- */
             QProgressBar {
-                background: #2A2A3A;
-                border-radius: 4px;
+                background: #23232F;
+                border: 1px solid #2E2E40;
+                border-radius: 8px;
+                color: #EDEDF5;
+                font-size: 10px;
+                text-align: center;
             }
             QProgressBar::chunk {
                 background-color: #8E2DE2;
-                border-radius: 4px;
+                border-radius: 8px;
             }
-            #processButton {
-                background-color: #8E2DE2;
-                color: white;
-                font-weight: bold;
-                font-size: 14px;
+
+            /* ---- Status chip ---- */
+            QLabel#statusChip {
+                border-radius: 6px;
+                padding: 7px;
+                font-weight: 600;
+                background-color: #23232F;
+                border: 1px solid #2E2E40;
+                color: #C7C7D6;
             }
-            #processButton:hover {
-                background-color: #9D3DD5;
+            QLabel#statusChip[state="processing"] {
+                background-color: #241E3A;
+                border: 1px solid #4A3A80;
+                color: #C9AEFF;
             }
-            QLineEdit[monitoringActive="true"] {
-                background-color: #3A4A3A;
+            QLabel#statusChip[state="success"] {
+                background-color: #16261E;
+                border: 1px solid #2E6A46;
+                color: #6EE7A8;
+            }
+            QLabel#statusChip[state="error"] {
+                background-color: #2A1A1E;
+                border: 1px solid #7A3A42;
+                color: #FF9AA6;
+            }
+
+            QScrollArea {
+                background: transparent;
+                border: none;
             }
         """)
-        self.process_btn.setObjectName("processButton")
 
         # Set dark palette
         palette = self.palette()
-        palette.setColor(QPalette.Window, QColor("#1E1E2E"))
+        palette.setColor(QPalette.Window, QColor("#14141C"))
         palette.setColor(QPalette.WindowText, Qt.white)
-        palette.setColor(QPalette.Base, QColor("#2A2A3A"))
+        palette.setColor(QPalette.Base, QColor("#23232F"))
         palette.setColor(QPalette.Text, Qt.white)
         self.setPalette(palette)
 
+    def _set_status(self, text, state="neutral"):
+        """Update the status chip's text and recolor it (processing / success / error / neutral)."""
+        self.status.setText(text)
+        self.status.setProperty("state", state)
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+
     def update_ui(self):
         # Show/hide mode-specific parameters
-        is_reformat = self.mode_group.checkedId() == 2
-        is_smart = self.mode_group.checkedId() == 3
+        checked_id = self.mode_group.checkedId()
+        is_reformat = checked_id == 2
+        is_smart = checked_id == 3
 
         # Bitrate field (Reformat mode)
         self.bitrate_layout.itemAt(0).widget().setVisible(is_reformat)
@@ -1192,6 +1648,15 @@ class VideoClipper(QMainWindow):
         # Target size field (Smart mode)
         self.target_layout.itemAt(0).widget().setVisible(is_smart)
         self.target_layout.itemAt(1).widget().setVisible(is_smart)
+
+        # Keep the persistent "what does this mode do" hint in sync
+        if checked_id in self.MODE_HINTS:
+            self.mode_hint_label.setText(self.MODE_HINTS[checked_id])
+
+        # Keep the persistent mode description in sync with the selection
+        checked_id = self.mode_group.checkedId()
+        if checked_id in self.MODE_HINTS:
+            self.mode_hint_label.setText(self.MODE_HINTS[checked_id])
 
     def browse_video(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -1317,6 +1782,7 @@ class VideoClipper(QMainWindow):
 
         # Determine output directory
         if self.monitoring_active and video_path:
+            # For monitored videos: create sanitized per-video directory
             base_name = os.path.splitext(os.path.basename(video_path))[0]
             safe_name = self.sanitize_folder_name(base_name)
             output_dir = os.path.join(self.listener.output_path, safe_name)
@@ -1333,7 +1799,7 @@ class VideoClipper(QMainWindow):
         # Start processing
         self.currently_processing = True
         self.set_ui_enabled(False)
-        self.status.setText(f"⚙️ Processing: {os.path.basename(video_path)}"[:100])
+        self._set_status(f"⚙️ Processing: {os.path.basename(video_path)}"[:100], "processing")
 
         self.processor = VideoProcessor(
             self.mode,
@@ -1378,7 +1844,7 @@ class VideoClipper(QMainWindow):
 
         self.listener = FolderListener(folder, monitor_output)
         self.listener.new_video_detected.connect(self.process_monitored_video)
-        self.listener.status_update.connect(self.status.setText)
+        self.listener.status_update.connect(lambda t: self._set_status(t, "neutral"))
         self.listener.start()
 
         self.monitoring_active = True
@@ -1387,7 +1853,7 @@ class VideoClipper(QMainWindow):
         self.monitor_field.setProperty("monitoringActive", "true")
         self.monitor_field.style().unpolish(self.monitor_field)
         self.monitor_field.style().polish(self.monitor_field)
-        self.status.setText(f"🔍 Monitoring: {folder}")
+        self._set_status(f"🔍 Monitoring: {folder}", "processing")
 
     def stop_monitoring(self):
         if not self.monitoring_active and self.listener is None:
@@ -1396,7 +1862,10 @@ class VideoClipper(QMainWindow):
         if self.listener and self.listener.isRunning():
             self.listener.requestInterruption()
             self.listener.stop()
-
+            # The listener's internal waits are now interruptible in ~0.25s
+            # increments (see FolderListener._sleep_interruptible), so a
+            # generous-but-bounded wait here should reliably succeed without
+            # ever needing terminate().
             if not self.listener.wait(9000):
                 QMessageBox.warning(self, "Warning", "Listener thread didn't stop gracefully")
                 self.listener.terminate()
@@ -1417,7 +1886,7 @@ class VideoClipper(QMainWindow):
         self.monitor_field.setProperty("monitoringActive", "false")
         self.monitor_field.style().unpolish(self.monitor_field)
         self.monitor_field.style().polish(self.monitor_field)
-        self.status.setText("🛑 Monitoring stopped")
+        self._set_status("🛑 Monitoring stopped", "neutral")
 
     def process_monitored_video(self, video_path):
         with QMutexLocker(self.video_queue_mutex):
@@ -1441,13 +1910,13 @@ class VideoClipper(QMainWindow):
             self.processor.deleteLater()
             self.processor = None
 
-        self.status.setText(f"✅ Completed: {os.path.basename(output_file)}"[:100])
+        self._set_status(f"✅ Completed: {os.path.basename(output_file)}"[:100], "success")
         self.set_ui_enabled(True)
         self.process_next_video()
 
     def show_error(self, message):
         self.currently_processing = False
-        self.status.setText(f"❌ Error: {message}"[:150])
+        self._set_status(f"❌ Error: {message}"[:150], "error")
         QMessageBox.critical(self, "Error", message)
         self.set_ui_enabled(True)
 
@@ -1475,6 +1944,7 @@ class VideoClipper(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setFont(QFont("Segoe UI", 10))
     window = VideoClipper()
     icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_internal", "red_vic.ico")
     if os.path.exists(icon_path):

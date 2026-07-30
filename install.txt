@@ -1,1 +1,1 @@
-pyinstaller --windowed --noconsole --add-binary "D:\Program Files\ffmpeg;." --icon=red_vic_noBG_upscayl_3x_digital-art-4x.png --add-data "red_vic_noBG_upscayl_3x_digital-art-4x.png;." vidoe_clipper.py
+pyinstaller --windowed --noconsole --add-binary "ffmpeg;." --icon=red_vic_noBG_upscayl_3x_digital-art-4x.png --add-data "red_vic_noBG_upscayl_3x_digital-art-4x.png;." vidoe_clipper.py
